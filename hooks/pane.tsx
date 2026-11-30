@@ -4,7 +4,7 @@ import { pauseClaude, readClaude } from './claude'
 import { claudeRows, claudeThread } from './claude-pane'
 import type { CrewMsg, CrewView, CrewWorker } from '../types'
 import { PANE, act, expandMessage, loadHistory, openThread, pauseHistory, readCrew, setView, toggleGroup } from './crew'
-import { GLYPH, LABEL, TONE, age, clampText, clip, deliveryWarning, groups, messageSender, oneLine, tag, tally, toneProps, workerSummary } from './model'
+import { GLYPH, TONE, age, clampText, clip, deliveryWarning, groups, messageSender, oneLine, tag, tally, toneProps, workerSummary } from './model'
 
 type Ctx = {
   ui: ReturnType<Engine['ui']['resolve']>
@@ -45,12 +45,16 @@ function excerpt($: Engine, c: Ctx, text: string, key: string, lines: number) {
   </Box>
 }
 
-function message($: Engine, c: Ctx, w: CrewWorker, m: CrewMsg) {
-  const { ui: { Box, Text, Button }, cols, now, v } = c
-  const sender = messageSender(w.name, m)
-  const kind = m.kind === 'done' ? 'DONE reported' : m.kind === 'ask' ? 'question' : m.kind === 'out' ? '' : 'progress'
+const messageKind: Record<CrewMsg['kind'], string> = { done: 'DONE reported', ask: 'question', out: '', report: 'progress', idle: 'quiet notice' }
+
+function message($: Engine, c: Ctx, m: CrewMsg, w?: CrewWorker, inspecting = false) {
+  const { ui: { Box, Text }, cols, now } = c
+  const sender = m.kind === 'idle' ? 'Bridge · ' + oneLine(m.peer)
+    : w ? messageSender(w.name, m) : m.worker ? oneLine(m.worker) + ' · earlier or unverified run' : 'Intercom · ' + oneLine(m.peer)
+  const kind = messageKind[m.kind]
   return <Box key={'msg-' + m.id} flexDirection="column" marginBottom={1}>
     <Text {...toneProps(m.kind === 'ask' ? TONE.ask : undefined)}>{clip(sender + (kind ? ' · ' + kind : '') + ' · ' + age(m.at, now), cols)}</Text>
+    {inspecting && m.senderId && <Text dimColor>{oneLine(m.senderId) + ' · message ' + oneLine(m.id)}</Text>}
     {excerpt($, c, m.text, m.id, 5)}
     {m.checks && <Box flexDirection="column">
       <Text color={m.checks.ok ? 'success' : 'warning'}>{clip('Git checks ' + (m.checks.ok ? 'passed' : 'failed') + ' · checked ' + age(m.checks.at, now), cols)}</Text>
@@ -84,8 +88,20 @@ function thread($: Engine, c: Ctx, w?: CrewWorker) {
     {history && <Box flexDirection="column">
       <Text dimColor>{history.messages.length + ' retained messages shown · read-only'}</Text>
       {!history.hasOlder && <Text dimColor>Start of retained history. Older records may have expired.</Text>}
-      {history.messages.map(m => message($, c, w, m))}
+      {history.messages.map(m => message($, c, m, w))}
       {history.messages.length === 0 && <Text dimColor>No retained messages for this run.</Text>}
+    </Box>}
+  </Box>
+}
+
+function inspection($: Engine, c: Ctx, workers: CrewWorker[], messages: CrewMsg[]) {
+  const { ui: { Box, Button, Text }, v } = c
+  if (!messages.length) return null
+  return <Box flexDirection="column">
+    <Button plain key="inspection" label={(v.inspecting ? '▾ ' : '▸ ') + 'Inspection history · ' + messages.length} onPress={() => setView($, { inspecting: !v.inspecting })} />
+    {v.inspecting && <Box flexDirection="column">
+      <Text dimColor>Recent notices and messages · read-only</Text>
+      {messages.map(m => message($, c, m, workers.find(w => w.runScoped && w.name === m.worker && w.id === m.senderId && w.runId === m.runId), true))}
     </Box>}
   </Box>
 }
@@ -104,6 +120,7 @@ export const registerPane = (on: On) => {
     const native = await readClaude($)
     if (native.view.selected) return claudeThread($, c.ui, native, c.cols, now)
     if (view.sel) return thread($, c, workers.find(w => w.name === view.sel))
+    const notices = feed.filter(m => m.inspection || m.kind === 'idle' || (!m.worker && m.kind !== 'out'))
     const { Box, Button, Text } = c.ui
     const sections = groups(workers)
     const first = sections.find(g => !view.collapsed.includes(g.name))?.workers[0]
@@ -116,7 +133,7 @@ export const registerPane = (on: On) => {
         (warning ?? 'Bridge ' + delivery.bridge) + (inbox ? ' · ' + inbox.awaitingAck + ' awaiting ack' : ' · inbox unknown'), c.cols)}</Text>
       {!!inbox?.awaitingAck && inbox.oldestAt !== undefined && <Text dimColor>{'Oldest stored report: ' + age(inbox.oldestAt, now)}</Text>}
       {delivery.bridge === 'stopped' && <Text color="warning">Run /reload-plugins to retry the bridge.</Text>}
-      {delivery.deferred > 0 && <Text color="warning">{delivery.deferred + ' run(s) retrying submission'}</Text>}
+      {delivery.deferred > 0 && <Text color="warning">{delivery.deferred + ' report(s) retrying wake'}</Text>}
       {delivery.ackDelayed > 0 && <Text color="warning">{delivery.ackDelayed + ' ack(s) retrying'}</Text>}
       {ask > 0 && <Text color="warning">{ask + ' waiting on lead'}</Text>}
       {workers.length === 0 && native.crew.workers.length === 0 && !native.crew.error && <Text dimColor>No workers yet. Ask the lead to delegate a task.</Text>}
@@ -126,6 +143,7 @@ export const registerPane = (on: On) => {
         {!view.collapsed.includes(g.name) && g.workers.map(w => row($, c, w, w === first))}
       </Box>)}
       {(native.crew.workers.length > 0 || native.crew.error) && claudeRows($, c.ui, native, c.cols, workers.length === 0)}
+      {inspection($, c, workers, notices)}
       <Text dimColor>Explore here. Direct agents in their terminals.</Text>
     </Box>
   })

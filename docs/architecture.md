@@ -48,7 +48,7 @@ The installed intercom client interface is mirrored for version 0.18.1. Changes 
 stateDiagram-v2
     direction LR
     state "Active worker" as active {
-        idle --> working: Lead message
+        idle --> working: New assignment
         working --> needsAnswer: Question
         idle --> needsAnswer: Question
         needsAnswer --> working: Lead reply
@@ -61,27 +61,33 @@ stateDiagram-v2
 
 Spawn starts in working state when given a task, otherwise idle.
 Progress does not change task state. An unanswered question stays open even if a DONE follows it.
-A respawn under the same name gets a new display number while retaining its deterministic intercom id.
+A new spawn has a run-derived broker identity. Existing pre-upgrade workers retain their names and addresses for unthreaded sends; respawn them for generation-safe wake and threaded replies. A nudge does not close a question or start a new assignment.
 
 ## Delivery and recovery
 
 1. The bridge persists an incoming report before sending its broker receipt.
 2. After the initial crew snapshot, it announces reports in order within each sender and run. DONE verification does not block other runs.
-3. The mod holds progress. A question, DONE, quiet alert, or non-crew message starts a prompt submission. Reports for the same sender and run are processed in order; retrying one sender does not block another.
-4. After the host accepts a report or digest, the mod records its IDs and queues acknowledgements. The bridge removes a report from its inbox on ack. If that call fails, the mod retries the ack without submitting the report again.
+3. Only an explicit question, broker ask, or DONE from a current owned run is eligible to wake the active lead conversation. Progress waits for a human prompt or that run's urgent turn. Quiet alerts, outside-crew traffic, and stale or unverifiable reports remain available for inspection without entering prompt context.
+4. Model delivery is acknowledged only when accepted prompt context still contains the digest or the correlated automatic turn starts. The mod records delivered IDs and queues acknowledgements; failed acks retry without resubmitting an accepted report. A broker receipt establishes transport receipt, not model intake.
 
 The agterm pane id determines the lead identity. Reload, clear, and resume in the same pane reuse it.
 A restarted bridge replays unacknowledged reports and rechecks DONE claims.
 The mod keeps recent seen ids to suppress duplicate delivery after reloads.
 
-Dropped or failed prompt submissions retry every 15 seconds while the mod is running. After three failures the strip reports a delivery delay. The mod serializes host submissions, not the delay between attempts. A bridge replay of an in-flight ID does not enqueue a second submission.
+A busy lead holds urgent reports and can receive up to four in one wake after its turn ends. The mod rechecks conversation, worker run, and lead activity immediately before submitting. The host skips the submitting plugin's own `prompt.submit` hook, so the mod cannot recheck a queued wake there. It tries a definitely refused wake at most three times, 15 seconds apart, and stops trying to wake for a report after 15 minutes. A queued submission or an unknown outcome is not resubmitted automatically. The next human prompt can take waiting reports from the current conversation; stale and unowned replays stay in inspection history.
 
 The read-only strip, `/crew`, and `list` show transport health. The bridge reports count and oldest known arrival time for reports awaiting ack. This is not a count of unread turns. The mod separately reports repeated submission failures and failed acks.
 The mod retries bridge exits with exponential backoff, up to 30 seconds between starts.
 It stops after 20 consecutive attempts without a ready event.
 
-Delivery is not exactly-once. A crash between prompt submission and acknowledgement can cause a replay.
+Delivery is not exactly-once. A crash between prompt entry and recording its receipt can cause replay into inspection history. The host owns turn scheduling; the mod cannot cancel a prompt the host has already admitted.
 The broker's offline mailbox is in memory. Restarting the broker loses messages not yet persisted by the bridge.
+
+## Discovery and replies
+
+`list` defaults to the owned Pi crew and delivery health. Explicit `related` discovery uses local Git identity to match the physical checkout, shared clone, or canonical repository of the lead or a current owned worker; `all` exposes all live sessions. Repository proximity is discovery, not ownership. Non-crew sends require an exact live broker ID; aliases are local to the crew.
+
+A threaded reply must resolve a retained message to its original sender and current worker run. A wrong recipient, expired or unverifiable binding, broker refusal, or uncertain outcome never triggers an automatic plain send. Broker asks use the broker's reply mechanism; locally threaded messages use the same verified recipient.
 
 ## Observer and manager separation
 
@@ -144,10 +150,10 @@ New crew directories use mode `0700`. JSON state, feed files, and briefs use `06
 | Data | Retention or bound |
 | --- | --- |
 | Worker records | Until forgotten. Stopped records are eligible for removal after 30 minutes. |
-| Open questions | Until the lead sends a message or the worker stops. |
+| Open questions | Until specifically answered or the worker stops; expiry of wake eligibility alone does not close them. |
 | Message feed | Latest 50 messages per worker run by default, no older than 24 hours, after pruning, configurable with `PI_CREW_HISTORY_LIMIT`. The global feed is capped at 1,000 lines and compacts to 750. Non-crew senders share one configured message budget. |
 | Unacknowledged inbox | Until acknowledgement. Progress stays pending until the lead accepts a digest in a related report or user prompt. The digest includes up to 50 reports and 12,000 characters of rendered report text. It counts omitted updates explicitly. Full text is subject to feed retention. |
-| Pending intercom asks | Entries older than one day are discarded at load. The broker can expire them earlier. |
+| Reply bindings | Retained sender and run identity is required to reply; expired or legacy unbound records cannot authorize a reply. Broker asks can expire earlier than local history. |
 | Worker briefs and launchers | Remain in the crew directory, including after a worker is forgotten. |
 | Other inactive crew directories | Removed at bridge startup after seven days without a change. |
 
@@ -161,6 +167,6 @@ The pane is a recent-message view, not a permanent archive. Delivered report tex
 - The working-directory brief and git checks detect some mistakes. They do not confine workers or detect every edit outside a worktree.
 - DONE verification checks current git state and reported fields. It does not execute tests, validate log contents, or attribute main-checkout changes to a worker.
 - The Unix control socket uses mode `0600`. This is a same-user local workflow, not an authenticated multi-user service.
-- Other broker sessions can message the lead and start turns. Quoting their text does not prevent prompt injection.
-- Task briefs, messages, and quiet-alert terminal excerpts can contain private code or secrets. They can enter the lead's model context.
+- Outside-crew broker messages remain inspectable but do not wake the lead or enter prompt context. Quoting worker text does not prevent prompt injection.
+- Task briefs and worker messages can contain private code or secrets and can enter the lead's model context.
 - Transport is local. Model API requests still follow each agent's provider configuration.

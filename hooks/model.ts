@@ -85,11 +85,8 @@ export function turnHead(w: CrewWorker | undefined, kind: CrewMsg['kind'] | 'idl
   return `${kind === 'ask' ? GLYPH.ask : kind === 'done' ? GLYPH.idle : GLYPH.work} Worker ${tag(w)} ${verb}`
 }
 
-/**
- * Only what needs the lead starts a turn: a question, a DONE and the quiet alert. A worker's progress waits in the band
- * for the next turn. A session that is not a crew worker has no band row to wait in, so its message starts a turn too.
- */
-export const startsTurn = (ev: Pick<CrewInbound, 'kind' | 'from'>) => ev.kind !== 'report' || !ev.from.worker
+/** Only a worker's explicit question or DONE can start a turn. */
+export const startsTurn = (ev: Pick<CrewInbound, 'kind' | 'from'>) => !!ev.from.worker && (ev.kind === 'ask' || ev.kind === 'done')
 
 /**
  * Text another agent wrote, as the model reads it: who sent it and crew-net's sentence, then the text inside a fence
@@ -135,7 +132,6 @@ export function turnText(worker: CrewWorker | undefined, ev: CrewInbound, earlie
     stale ? 'Report from previous run of worker ' + peer : turnHead(worker, ev.kind, peer),
     ...(stale ? ['Do not treat this as a report from the current worker run.'] : []),
     ...(!stale && ev.kind === 'ask' ? [`Answer with mcp__pi-crew__send to "${peer}" replyTo "${ev.id}".`] : []),
-    ...(!stale && ev.kind === 'idle' ? [`Check it: its screen below, mcp__pi-crew__send to nudge "${peer}", or mcp__pi-crew__stop.`] : []),
     oneLine(`intercom id ${ev.from.id}, cwd ${ev.from.cwd}, message ${ev.id}${ev.replyTo ? `, in reply to ${ev.replyTo}` : ''}`),
     ...(checks ? [checks] : []),
     '',
@@ -146,7 +142,7 @@ export function turnText(worker: CrewWorker | undefined, ev: CrewInbound, earlie
 
 /** The block the user's prompt carries beside it: the reports that waited, one after another. */
 export function progressText(reports: string[]): string {
-  return ['pi-crew: reports your workers sent since the last turn. None was marked Q: or DONE:, so none started a turn.', ...reports].join('\n\n')
+  return ['pi-crew: reports your workers sent since the last turn. These waited for your prompt.', ...reports].join('\n\n')
 }
 
 export function messageSender(name: string, m: CrewMsg): string {
@@ -170,7 +166,7 @@ export function isHistory(v: unknown): v is CrewHistory {
   return record(v) && typeof v.name === 'string' && (v.runId === undefined || typeof v.runId === 'string') &&
     typeof v.hasOlder === 'boolean' && Array.isArray(v.messages) && v.messages.every(m =>
       record(m) && typeof m.id === 'string' && typeof m.text === 'string' && typeof m.at === 'number' &&
-      ['ask', 'done', 'report', 'out'].includes(String(m.kind)) && typeof m.peer === 'string' &&
+      ['ask', 'done', 'report', 'out', 'idle'].includes(String(m.kind)) && typeof m.peer === 'string' &&
       (m.sender === undefined || m.sender === 'lead' || m.sender === 'worker') &&
       (m.runId === undefined || typeof m.runId === 'string') &&
       (m.checks === undefined || (record(m.checks) && typeof m.checks.ok === 'boolean' && typeof m.checks.at === 'number' &&

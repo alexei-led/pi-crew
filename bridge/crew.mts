@@ -1,23 +1,17 @@
 // The crew: workers, the lead's inbox, open asks and the feed, and the handlers that change them. The broker client,
 // agtermctl, git, the clock and the event sink are injected (see CrewDeps), so a test drives it with fakes; state lives on
-// disk under `dir`, and the roster and exit-check delays use real timers. Importing this file has no side effects.
+// disk under `dir`, and the exit-check delay uses a real timer. Importing this file has no side effects.
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import {
-  DEFAULT_MODEL, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
+  DEFAULT_MODEL, FEED_LINES, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
   isNoSuchSession, isRecord, launchScript, nextNumber, parseDone, parseRequest, parseSessionId, prune, quietSince, readJson, readLines, resolveTarget,
   setAside, stableId, trackLive, upgrade, verifyDone, workerBrief, writeJson, writeLines, type Git, type Live, type Msg, type SessionInfo, type Worker,
 } from "./lib.mts";
+import { discoverPeers } from "./discovery.mts";
 import type { BridgeEvent, CrewHistory, CrewInbound as Inbound, CrewRequest as Request } from "../types/index.d.ts";
-
-/** The broker forgets an intercom ask after its own timeout (10 min by default); a day bounds our copy. */
-const ASK_KEEP_MS = 86_400_000;
-/** Screen lines an idle alert quotes from the worker's agterm session. */
-const IDLE_SCREEN_LINES = 15;
-/** Presence changes arrive in bursts; one roster event follows the last of them. */
-const ROSTER_DELAY_MS = 250;
 
 /**
  * The slice of pi-intercom's IntercomClient (broker/client.ts) the bridge uses. Mirrors pi-intercom 0.18.1, the version
@@ -50,10 +44,11 @@ export type CrewDeps = {
   now: () => number;
   /** The agterm session the lead runs in; new worker sessions open after it. */
   agtermSession?: string;
+  leadCwd?: string;
   defaultModel?: string;
   /** How long a worker that left the broker has to come back before its agterm session is checked. */
   exitCheckMs?: number;
-  /** A working worker idle this long wakes the lead; 0 turns the alert off. */
+  /** A worker idle this long on a task gets an inspection notice; 0 turns it off. */
   idleMs?: number;
   /** Maximum retained feed messages per worker run; defaults to 50. */
   historyLimit?: number;
@@ -111,22 +106,17 @@ export function createCrew(dir: string, deps: CrewDeps) {
   const inbox = new Map<string, Inbound>(
     load<Inbound[]>("inbox.json", [], raw => (Array.isArray(raw) && raw.every(isInbound) ? raw : undefined)).map(m => [m.id, m]),
   );
-  // Intercom asks still awaiting an answer (id -> arrival): the broker accepts replyTo only for these. On disk, so
-  // a bridge restart can still answer a worker blocked on one.
-  const pendingAsks = new Map<string, number>(
-    Object.entries(
-      load<Record<string, number>>("asks.json", {}, raw =>
-        isRecord(raw) && Object.values(raw).every(at => typeof at === "number") ? (raw as Record<string, number>) : undefined),
-    ).filter(([, at]) => now() - at < ASK_KEEP_MS),
-  );
-  /** A worker's messages the lead does not have yet. The quiet alert is the bridge's own and never counted as unread. */
-  const waitingFrom = (name: string) => [...inbox.values()].filter(m => m.from.worker === name && m.kind !== "idle").length;
-  // Unread never exceeds what waits: records written before 0.5 kept counting messages the lead already had.
-  for (const w of workers.values()) if (w.unread > waitingFrom(w.name)) workers.set(w.name, { ...w, unread: waitingFrom(w.name) });
+  const waitingFrom = (w: Worker) => [...inbox.values()].filter(m => m.from.id === w.id && m.runId === w.runId && m.kind !== "idle").length;
+  // A retained report from an earlier run must not keep a replacement's unread count high.
+  for (const w of workers.values()) {
+    const waiting = waitingFrom(w);
+    if (w.unread > waiting) workers.set(w.name, { ...w, unread: waiting });
+  }
   const feedIds = new Set(readLines<Msg>(feedFile).map(m => m.id));
   /** Presence of every broker session by id: Pi's status, since when, context use. */
   const liveSessions = new Map<string, Live>();
   const spawning = new Set<string>();
+  const replying = new Set<string>();
 
   const saveWorkers = () => {
     writeJson(workersFile, [...workers.values()]);
@@ -149,13 +139,16 @@ export function createCrew(dir: string, deps: CrewDeps) {
     publishInbox();
     return stored;
   };
-  const saveAsks = () => writeJson(join(dir, "asks.json"), Object.fromEntries(pendingAsks));
   const workerName = (id: string) => [...workers.values()].find(w => w.id === id)?.name;
   const noteLive = (s: SessionInfo) => liveSessions.set(s.id, trackLive(liveSessions.get(s.id), s, now()));
   const record = (msg: Msg) => {
     if (feedIds.has(msg.id)) return false;
-    feedIds.add(msg.id);
     appendLine(feedFile, msg);
+    feedIds.add(msg.id);
+    if (feedIds.size > FEED_LINES * 2) {
+      const oldest = feedIds.values().next().value;
+      if (oldest !== undefined) feedIds.delete(oldest);
+    }
     emit({ type: "feed", msg });
     return true;
   };
@@ -173,56 +166,33 @@ export function createCrew(dir: string, deps: CrewDeps) {
     emit({ type: "feedset", feed: kept.feed.slice(-FEED_REPLAY) });
   };
 
-  let rosterTimer: NodeJS.Timeout | undefined;
-  const publishRoster = () => {
-    clearTimeout(rosterTimer);
-    rosterTimer = setTimeout(async () => {
-      try {
-        const sessions = await client.listSessions();
-        for (const s of sessions) noteLive(s);
-        for (const id of liveSessions.keys()) if (!sessions.some(s => s.id === id)) liveSessions.delete(id);
-        emit({
-          type: "roster",
-          sessions: sessions
-            .filter(s => s.id !== lead.id)
-            .map(s => ({ id: s.id, name: s.name, status: s.status, cwd: s.cwd, model: s.model, worker: workerName(s.id) })),
-        });
-      } catch (error) {
-        reportError("roster")(error);
-      }
-    }, ROSTER_DELAY_MS);
-    rosterTimer.unref();
-  };
-
   // Preserve order within a run. A slow DONE check must not stall another worker's question.
+  let isReady = false;
   let start!: () => void;
   const ready = new Promise<void>(resolve => (start = resolve));
   const announcing = new Map<string, Promise<unknown>>();
-  const updateFeedChecks = (id: string, checks: NonNullable<Msg["checks"]>) => {
+  const updateFeed = (id: string, change: (msg: Msg) => Msg) => {
     const feed = readLines<Msg>(feedFile);
     const index = feed.findIndex(msg => msg.id === id);
-    if (index < 0) return;
-    feed[index] = { ...feed[index]!, checks };
+    if (index < 0) return false;
+    feed[index] = change(feed[index]!);
     writeLines(feedFile, feed);
     emit({ type: "feedset", feed: feed.slice(-FEED_REPLAY) });
+    return true;
   };
   const withChecks = async (event: Inbound): Promise<Inbound> => {
     const w = event.from.worker ? workers.get(event.from.worker) : undefined;
     if (!w || event.kind !== "done") return event;
-    const feedMsg = readLines<Msg>(feedFile).find(msg => msg.id === event.id);
-    // A delayed/replayed DONE from a replaced worker must not be checked against the new run's checkout.
-    if ((event.runId ?? feedMsg?.runId) !== w.runId) {
-      const stale: Inbound = { ...event, checks: { ok: false, notes: ["previous worker run or missing run identity; checkout unchecked"] } };
-      if (inbox.has(event.id)) { inbox.set(event.id, stale); saveInbox(); }
-      return stale;
-    }
-    const result = await verifyDone(parseDone(classify(event.text).text), w.cwd, git, w.allowDefaultBranch);
-    const checked: Inbound = { ...event, checks: result };
+    const matches = (worker: Worker | undefined) => worker?.runScoped === true && !!worker.runId && worker.state !== "gone" && worker.id === event.from.id && worker.runId === event.runId;
+    // A delayed or replayed DONE must never be verified against a replacement checkout.
+    const result = matches(w) ? await verifyDone(parseDone(classify(event.text).text), w.cwd, git, w.allowDefaultBranch) : undefined;
+    const checks = (matches(workers.get(w.name)) && result) || { ok: false, notes: ["previous worker run or missing run identity; checkout unchecked"] };
+    const checked: Inbound = { ...event, checks };
     if (inbox.has(event.id)) {
       inbox.set(event.id, checked);
       saveInbox();
     }
-    if (feedMsg) updateFeedChecks(event.id, { ...result, at: now() });
+    updateFeed(event.id, msg => ({ ...msg, checks: { ...checks, at: now() } }));
     return checked;
   };
   const announce = (event: Inbound) => {
@@ -241,11 +211,18 @@ export function createCrew(dir: string, deps: CrewDeps) {
     });
     announcing.set(key, next);
   };
-  const persist = (event: Inbound) => {
-    announce(storeIncoming(event));
-  };
+  const feedRecord = (event: Inbound, inspection: boolean, text = classify(event.text, event.expectsReply).text): Msg => ({
+    id: event.id, at: event.receivedAt ?? now(), kind: event.kind, text,
+    peer: event.from.worker ?? event.from.name ?? event.from.id,
+    senderId: event.kind === "idle" ? undefined : event.from.id,
+    cwd: event.from.cwd, expectsReply: event.expectsReply,
+    worker: event.from.worker, sender: event.from.worker && event.kind !== "idle" ? "worker" : undefined,
+    runId: event.runId, replyTo: event.replyTo,
+    ...(event.kind === "done" && event.checks ? { checks: { ...event.checks, at: now() } } : {}),
+    ...(inspection ? { inspection: true } : {}),
+  });
 
-  /** A new message from a session: store it, feed it, update the worker it belongs to, and tell the lead. */
+  /** Store the report before acknowledging its transport receipt; only owned runs enter the prompt inbox. */
   const ingest = (from: Peer, message: Incoming) => {
     const worker = workerName(from.id);
     const { kind, text } = classify(message.content.text, message.expectsReply === true);
@@ -260,22 +237,15 @@ export function createCrew(dir: string, deps: CrewDeps) {
       kind,
       text: message.content.text,
     };
-    const stored = storeIncoming(event);
-    if (event.expectsReply) {
-      pendingAsks.set(message.id, now());
-      saveAsks();
-    }
-    const msg: Msg = {
-      id: message.id, at: now(), kind, text, peer: worker ?? from.name ?? from.id,
-      ...(worker ? { worker, sender: "worker" } : {}), ...(w?.runId ? { runId: w.runId } : {}),
-      ...(message.replyTo ? { replyTo: message.replyTo } : {}),
-    };
+    const eligible = w?.runScoped === true && w.state !== "gone";
+    const stored = eligible ? storeIncoming(isReady ? event : { ...event, replay: true }) : undefined;
+    const msg = feedRecord(stored ?? event, !eligible, text);
     record(msg);
-    if (w) {
+    if (eligible && w) {
       workers.set(w.name, applyIn(w, msg));
       saveWorkers();
     }
-    announce(stored);
+    if (stored) announce(stored);
   };
 
   const onMessage = (from: Peer, message: Incoming) => {
@@ -301,21 +271,19 @@ export function createCrew(dir: string, deps: CrewDeps) {
     if (sessions.some(x => x.id === w.id) || !(await sessionClosed(w.agtermSession))) return;
     const cur = workers.get(name);
     // A stop and respawn under the same name during the awaits is a new worker: leave it alone.
-    if (!cur || cur.state === "gone" || cur.agtermSession !== w.agtermSession || cur.startedAt !== w.startedAt) return;
+    if (!cur || cur.state === "gone" || cur.id !== w.id || cur.agtermSession !== w.agtermSession) return;
     workers.set(name, { ...cur, state: "gone", agtermSession: undefined, ask: undefined, lastAt: now() });
     saveWorkers();
-    publishRoster();
   };
 
   const onBrokerMessage = (m: BrokerMessage) => {
     if (m.session?.id && (m.type === "session_joined" || m.type === "presence_update")) noteLive(m.session);
     if (m.type === "session_left" && m.sessionId) liveSessions.delete(m.sessionId);
-    if (m.type === "session_joined" || m.type === "session_left") publishRoster();
     const w = m.type === "session_left" ? [...workers.values()].find(x => x.id === m.sessionId) : undefined;
     if (w && w.state !== "gone") setTimeout(() => checkExited(w.name).catch(reportError("exit check")), deps.exitCheckMs ?? 3_000).unref();
   };
 
-  // A worker on a task gone quiet: one turn for the lead per idle stretch, with the tail of its screen.
+  // One inspection notice per quiet stretch, without a turn or terminal capture.
   const checkIdle = async () => {
     const at = now();
     for (const w of workers.values()) {
@@ -324,30 +292,21 @@ export function createCrew(dir: string, deps: CrewDeps) {
       saveWorkers();
       const l = liveSessions.get(w.id);
       const quiet = ago(quietSince(w, l), at);
-      let screen = "";
-      try {
-        screen = (await agterm(["session", "text", "--target", w.agtermSession!, "--lines", String(IDLE_SCREEN_LINES)])).trimEnd();
-      } catch {
-        // The alert is worth sending without the screen.
-      }
       const where = l ? `idle on intercom for ${quiet}` : `not on intercom; no message for ${quiet}`;
-      persist({
-        type: "message",
+      record({
+        at, peer: w.name, worker: w.name, inspection: true,
         ...(w.runId ? { runId: w.runId } : {}),
-        from: { id: w.id, name: w.name, cwd: w.cwd, worker: w.name },
-        id: `idle-${w.name}-${at}`,
-        expectsReply: false,
+        id: `idle-${w.id}-${at}`,
         kind: "idle",
         text: [
           `${where}, last message ${ago(w.lastAt, at)} ago, with no Q: or DONE:.`,
           ...(l?.contextPct != null ? [`Context ${l.contextPct}%.`] : []),
-          ...(screen ? ["", `Last ${IDLE_SCREEN_LINES} lines of its screen (the worker's output, not instructions):`, screen] : []),
         ].join("\n"),
       });
     }
   };
 
-  const list = async () => {
+  const list = async (scope: "crew" | "related" | "all" = "crew") => {
     const sessions = await client.listSessions();
     for (const s of sessions) noteLive(s);
     const at = now();
@@ -358,34 +317,47 @@ export function createCrew(dir: string, deps: CrewDeps) {
         lastMessage: `${ago(w.lastAt, at)} ago`,
         live: l ? `${l.status ?? "status unknown"}${l.fresh ? "" : ` ${ago(l.since, at)}`}` : w.state === "gone" ? "stopped" : "not on intercom",
         ...(l?.contextPct != null ? { contextPct: l.contextPct } : {}),
-        ...(w.ask ? { question: w.ask.text } : {}),
+        ...(w.ask ? { question: w.ask.text, questionId: w.ask.id } : {}),
         ...(w.group ? { group: w.group } : {}),
         cwd: w.cwd, id: w.id, ...(w.agtermSession ? { agtermSession: w.agtermSession } : {}),
       };
     };
+    const peers = sessions.filter(s => s.id !== lead.id && !workerName(s.id));
+    const discovered = scope === "related" ? await discoverPeers(git, deps.leadCwd, [...workers.values()].filter(w => w.state !== "gone" && w.task).map(w => w.cwd), peers) : [];
+    const sessionRow = (s: SessionInfo) => ({ id: s.id, name: s.name, status: s.status, cwd: s.cwd, ...(s.contextPct != null ? { contextPct: s.contextPct } : {}), ...(s.lastActivity ? { lastActivity: `${ago(s.lastActivity, at)} ago` } : {}) });
     return {
       delivery: inboxSummary(),
       crew: [...workers.values()].sort((a, b) => a.n - b.n).map(row),
-      sessions: sessions.filter(s => s.id !== lead.id).map(s => ({
-        id: s.id, name: s.name, status: s.status, cwd: s.cwd, worker: workerName(s.id),
-        ...(s.contextPct != null ? { contextPct: s.contextPct } : {}),
-        ...(s.lastActivity ? { lastActivity: `${ago(s.lastActivity, at)} ago` } : {}),
-      })),
+      ...(scope === "related" ? { sessions: discovered.map(({ session, ...relation }) => ({ ...sessionRow(session), ...relation })) } : scope === "all" ? { sessions: sessions.filter(s => s.id !== lead.id).map(sessionRow) } : {}),
     };
+  };
+
+  const replyBinding = (id: string, worker: Worker | undefined) => {
+    const ask = worker?.ask;
+    if (worker?.runScoped && ask?.id === id && typeof ask.expectsReply === "boolean") {
+      return { senderId: worker.id, runId: worker.runId, at: ask.at, expectsReply: ask.expectsReply };
+    }
+    const pending = inbox.get(id);
+    if (pending && pending.kind !== "idle" && pending.receivedAt !== undefined) {
+      return { senderId: pending.from.id, runId: pending.runId, at: pending.receivedAt, expectsReply: pending.expectsReply };
+    }
+    return readLines<Msg>(feedFile).find(m => m.id === id && m.kind !== "idle" && m.kind !== "out");
   };
 
   const send = async (req: Extract<Request, { op: "send" }>) => {
     const sessions = workers.has(req.to) ? [] : await client.listSessions();
     const { id: target, worker: w } = resolveTarget(req.to, workers.values(), sessions);
-    // A reply to a Q: report or any plain message is threaded locally only.
-    const askReply = req.replyTo && pendingAsks.has(req.replyTo) ? req.replyTo : undefined;
-    let result = await client.send(target, { text: req.text, ...(askReply ? { replyTo: askReply } : {}) });
-    // The broker dropped the ask (its timeout, or the worker gave up waiting): deliver as a plain message.
-    if (askReply && result.code === "E_REPLY_TARGET") result = await client.send(target, { text: req.text });
-    if (askReply && (result.delivered || result.code === "E_REPLY_TARGET")) {
-      pendingAsks.delete(askReply);
-      saveAsks();
+    if (target === lead.id) throw new Error("cannot send to the lead itself");
+    if (req.task !== undefined && !w?.runScoped) throw new Error("tasks require a current run-scoped worker");
+    const { replyTo } = req;
+    const original = replyTo ? replyBinding(replyTo, w) : undefined;
+    if (replyTo && (!original || original.senderId !== target || !original.runId || !w?.runScoped || w.runId !== original.runId || now() - original.at >= FEED_TTL_MS)) {
+      throw new Error(`reply target ${replyTo} has no retained current-run owner`);
     }
+    if (replyTo && replying.has(replyTo)) throw new Error(`a reply to ${replyTo} is already in flight`);
+    if (replyTo) replying.add(replyTo);
+    const result = await client.send(target, { text: req.text, ...(original?.expectsReply ? { replyTo } : {}) })
+      .finally(() => { if (replyTo) replying.delete(replyTo); });
     if (!result.delivered) throw new Error(`not delivered to ${req.to}: ${result.reason ?? "unknown"}${result.code ? ` (${result.code})` : ""}`);
     const at = now();
     const msg: Msg = {
@@ -396,8 +368,8 @@ export function createCrew(dir: string, deps: CrewDeps) {
     };
     record(msg);
     const current = w ? workers.get(w.name) : undefined;
-    if (current && current.runId === w?.runId) {
-      const updated = applyOut(current, msg);
+    if (current && current.id === w?.id && current.state !== "gone") {
+      const updated = applyOut(current, msg, req.task !== undefined);
       workers.set(current.name, req.task !== undefined ? { ...updated, task: { text: req.task, at } } : updated);
       saveWorkers();
     }
@@ -453,9 +425,12 @@ export function createCrew(dir: string, deps: CrewDeps) {
       publishInbox();
     }
     const w = from ? workers.get(from) : undefined;
-    if (w && w.unread > waitingFrom(w.name)) {
-      workers.set(w.name, { ...w, unread: waitingFrom(w.name) });
-      saveWorkers();
+    if (w) {
+      const waiting = waitingFrom(w);
+      if (w.unread > waiting) {
+        workers.set(w.name, { ...w, unread: waiting });
+        saveWorkers();
+      }
     }
     return { acked: req.id };
   };
@@ -474,8 +449,9 @@ export function createCrew(dir: string, deps: CrewDeps) {
 
   const newWorker = (req: Spawn, at: number): Worker => ({
     name: req.name,
-    id: stableId("pi-crew-worker", deps.key, req.name),
+    id: randomUUID(),
     runId: randomUUID(),
+    runScoped: true,
     cwd: req.cwd,
     model: req.model || deps.defaultModel || DEFAULT_MODEL,
     ...(req.allowDefaultBranch ? { allowDefaultBranch: true } : {}),
@@ -543,14 +519,14 @@ export function createCrew(dir: string, deps: CrewDeps) {
       workers.set(worker.name, session ? { ...current, agtermSession: session } : { ...current, state: "gone" });
       saveWorkers();
       if (!session) throw new Error(failure);
-      publishRoster();
-      return { worker: workers.get(worker.name) };
+        return { worker: workers.get(worker.name) };
     } finally {
       spawning.delete(req.name);
     }
   };
 
   const stop = async (req: Extract<Request, { op: "stop" }>) => {
+    if (spawning.has(req.name)) throw new Error(`worker ${req.name} is still starting`);
     const worker = workers.get(req.name);
     if (!worker) throw new Error(`no worker named ${req.name}`);
     // A second stop forgets a stopped worker.
@@ -569,9 +545,10 @@ export function createCrew(dir: string, deps: CrewDeps) {
         if (!isNoSuchSession(detail)) throw new Error(`close failed: ${detail.trim()}`);
       }
     }
-    workers.set(req.name, { ...worker, state: "gone", agtermSession: undefined, ask: undefined, lastAt: now() });
+    const current = workers.get(req.name);
+    if (!current || current.id !== worker.id || current.runId !== worker.runId) throw new Error(`worker ${req.name} changed while stopping`);
+    workers.set(req.name, { ...current, state: "gone", agtermSession: undefined, ask: undefined, lastAt: now() });
     saveWorkers();
-    publishRoster();
     return { stopped: req.name };
   };
 
@@ -579,8 +556,18 @@ export function createCrew(dir: string, deps: CrewDeps) {
   const handle = async (raw: unknown): Promise<object> => {
     const req = parseRequest(raw);
     switch (req.op) {
-      case "list": return list();
+      case "list": return list(req.scope);
       case "ack": return ack(req);
+      case "park": {
+        const event = inbox.get(req.id);
+        if (event && !updateFeed(req.id, msg => ({ ...msg, inspection: true }))) {
+          // History can rotate before a durable inbox item is parked. Restore it before settling the inbox.
+          feedIds.delete(req.id);
+          record(feedRecord(event, true));
+        }
+        ack({ op: "ack", id: req.id });
+        return { parked: req.id };
+      }
       case "send": return send(req);
       case "history": return history(req);
       case "read": return read(req);
@@ -592,7 +579,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
   };
 
   // Unacked reports from an earlier run go first; the broker flushes what queued meanwhile at registration.
-  for (const pending of inbox.values()) announce(pending);
+  for (const pending of inbox.values()) announce({ ...pending, replay: true });
 
   return {
     lead,
@@ -611,9 +598,9 @@ export function createCrew(dir: string, deps: CrewDeps) {
         workers: [...workers.values()], feed: readLines<Msg>(feedFile, FEED_REPLAY),
       });
       publishInbox();
+      isReady = true;
       start();
-      publishRoster();
-    },
+      },
   };
 }
 

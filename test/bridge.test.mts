@@ -2,17 +2,17 @@
 import { strict as assert } from "node:assert";
 import { spawn, execFile, type ChildProcess } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, before, test } from "node:test";
 import { promisify } from "node:util";
 
-import { intercomPkg, stableId } from "../bridge/lib.mts";
+import { stableId } from "../bridge/lib.mts";
 
 const run = promisify(execFile);
 const root = new URL("..", import.meta.url).pathname;
 const bin = join(root, "bin/crew-bridge");
-const pkg = intercomPkg();
+const pkg = join(homedir(), ".pi/agent/npm/node_modules/pi-intercom");
 const KEY = "lead-pane-1";
 
 const tmp = mkdtempSync(join(tmpdir(), "pi-crew-it-"));
@@ -98,12 +98,27 @@ async function call(request: object, key = KEY, e: NodeJS.ProcessEnv = env): Pro
 }
 
 const leadId = stableId("pi-crew-lead", KEY);
-const workerId = stableId("pi-crew-worker", KEY, "api");
+let workerId = "";
 const clients: any[] = [];
 let bridge: Bridge | undefined;
+let broker: ChildProcess;
+before(async () => {
+  broker = spawn(process.execPath, ["--import", join(homedir(), ".pi/agent/npm/node_modules/tsx/dist/esm/index.mjs"), join(pkg, "broker/broker.ts")], { env, stdio: ["ignore", "pipe", "inherit"] });
+  await new Promise<void>((resolve, reject) => {
+    broker.stdout!.on("data", chunk => { if (String(chunk).includes("Intercom broker started")) resolve(); });
+    broker.once("error", reject);
+    broker.once("exit", code => reject(new Error(`broker exited before startup: ${code}`)));
+  });
+});
 after(async () => {
   await bridge?.stop();
   for (const c of clients) await c.disconnect().catch(() => {});
+  if (broker && broker.exitCode === null && broker.signalCode === null) {
+    const exited = new Promise(resolve => broker.once("exit", resolve));
+    broker.kill("SIGTERM");
+    await exited;
+  }
+  rmSync(tmp, { recursive: true, force: true });
 });
 
 async function workerClient(id = workerId, name = "api", status?: string) {
@@ -130,7 +145,8 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
       group: "backend",
     });
     assert.equal(code, 0, JSON.stringify(body));
-    assert.equal(body.worker.id, workerId);
+    assert.match(body.worker.id, /^[0-9a-f-]{36}$/);
+    workerId = body.worker.id;
     assert.equal(body.worker.agtermSession, "agterm-worker-1");
     assert.equal(typeof body.worker.runId, "string");
     runId = body.worker.runId;
@@ -240,7 +256,7 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
     for (const older of ["still checking", "progress"]) assert.ok(kinds.indexOf(older) > 0 && kinds.indexOf(older) < kinds.indexOf("while you were out"), older);
   });
 
-  await t.test("an intercom ask is answered with replyTo after a bridge restart, and as a plain message once the worker gave up", async () => {
+  await t.test("replies survive a bridge restart and never fall back after a cancelled ask", async () => {
     const waitFor = async (pred: (m: any) => boolean) => {
       for (let i = 0; i < 50 && !worker.inbox.some(pred); i++) await new Promise(r => setTimeout(r, 100));
       return worker.inbox.find(pred);
@@ -258,16 +274,27 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
     await bridge.next(e => e.type === "message" && e.id === dropped.id);
     await call({ op: "ack", id: dropped.id });
     worker.client.cancelAsk(dropped.id);
-    await new Promise(r => setTimeout(r, 200));
+    await worker.client.listSessions(); // Same connection: the broker processes cancellation before this response.
     const late = await call({ op: "send", to: "api", text: "localhost", replyTo: dropped.id });
-    assert.equal(late.code, 0, JSON.stringify(late.body));
-    assert.equal((await waitFor(m => m.content.text === "localhost"))?.replyTo, undefined);
+    if (late.code === 0) {
+      // 0.19 can demote the verified late reply itself. A bridge retry would lose this evidence.
+      assert.equal(late.body.demoted, "late_reply");
+      const received = await waitFor(m => m.content.text === "localhost");
+      assert.ok(received);
+      assert.equal(received.replyTo, undefined);
+    } else {
+      assert.match(late.body.error, /E_REPLY_TARGET/);
+      assert.ok(!worker.inbox.some((m: any) => m.content.text === "localhost"));
+    }
   });
 
   await t.test("list returns the crew as rows and the live sessions", async () => {
     const { code, body } = await call({ op: "list" });
     assert.equal(code, 0);
-    assert.ok(body.sessions.some((s: any) => s.id === workerId && s.worker === "api"));
+    assert.equal(body.sessions, undefined);
+    const all = await call({ op: "list", scope: "all" });
+    assert.equal(all.code, 0, JSON.stringify(all.body));
+    assert.ok(all.body.sessions.some((s: any) => s.id === workerId));
     const [row] = body.crew;
     assert.deepEqual([row.n, row.name, row.waitingOnLead, row.cwd, row.id], [1, "api", false, tmp, workerId]);
     assert.match(row.lastMessage, /^\d+m ago$/);
@@ -310,6 +337,7 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
     const again = await call({ op: "spawn", name: "api", cwd: tmp });
     assert.equal(again.code, 0, JSON.stringify(again.body));
     assert.equal(again.body.worker.n, 2, "numbers are never reused");
+    assert.notEqual(again.body.worker.id, workerId, "each spawn gets a new identity");
     assert.equal((await call({ op: "stop", name: "api" })).code, 0);
     assert.equal((await call({ op: "stop", name: "api" })).code, 0);
     assert.equal(JSON.parse(readFileSync(file, "utf8")).length, 0);
@@ -326,7 +354,7 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
   });
 });
 
-test("lead feedback: default-branch guard, DONE checks, idle alerts, send by session name", async t => {
+test("lead feedback, quiet notices, and explicit peer addressing", async t => {
   const key = "lead-pane-2";
   rmSync(closedMarker, { force: true });
   const e2 = { ...env, PI_CREW_IDLE_MIN: "0.01", PI_CREW_IDLE_CHECK_MS: "100" };
@@ -349,8 +377,9 @@ test("lead feedback: default-branch guard, DONE checks, idle alerts, send by ses
     const refused = await call({ op: "spawn", name: "onmain", cwd: main, task: "edit" }, key, e2);
     assert.equal(refused.code, 1);
     assert.match(refused.body.error, /on the default branch main; give the worker its own worktree/);
-    assert.equal((await call({ op: "spawn", name: "onmain", cwd: main, task: "edit", allowDefaultBranch: true }, key, e2)).code, 0);
-    const onmain = await workerClient(stableId("pi-crew-worker", key, "onmain"), "onmain", "thinking");
+    const spawned = await call({ op: "spawn", name: "onmain", cwd: main, task: "edit", allowDefaultBranch: true }, key, e2);
+    assert.equal(spawned.code, 0, JSON.stringify(spawned.body));
+    const onmain = await workerClient(spawned.body.worker.id, "onmain", "thinking");
     const head = await g(main, "rev-parse", "HEAD");
     const report = await onmain.client.send(lead2, { text: `DONE: inspected\nhead: ${head}\nbranch: main\ntests: none\nrc: 0\nlogs: none` });
     const checked = (await b.next(e => e.type === "message" && e.id === report.id)).checks;
@@ -360,8 +389,9 @@ test("lead feedback: default-branch guard, DONE checks, idle alerts, send by ses
     assert.equal((await call({ op: "stop", name: "onmain" }, key, e2)).code, 0);
   });
 
-  const slimId = stableId("pi-crew-worker", key, "slim");
-  assert.equal((await call({ op: "spawn", name: "slim", cwd: wt, task: "fix it" }, key, e2)).code, 0);
+  const spawned = await call({ op: "spawn", name: "slim", cwd: wt, task: "fix it" }, key, e2);
+  assert.equal(spawned.code, 0, JSON.stringify(spawned.body));
+  const slimId = spawned.body.worker.id;
   const slim = await workerClient(slimId, "slim", "thinking");
 
   await t.test("DONE carries the bridge's git checks", async () => {
@@ -377,32 +407,38 @@ test("lead feedback: default-branch guard, DONE checks, idle alerts, send by ses
     assert.equal((await b.next(e => e.type === "message" && e.id === progress.id)).checks, undefined);
   });
 
-  await t.test("a working worker idle on intercom alerts the lead once per idle stretch, with its screen", async () => {
+  await t.test("a working worker idle on intercom adds an inspection once per idle stretch", async () => {
     // Its DONE left it idle; only a task from the lead puts it back to work.
-    assert.equal((await call({ op: "send", to: "slim", text: "one more thing" }, key, e2)).code, 0);
+    assert.equal((await call({ op: "send", to: "slim", text: "one more thing", task: "one more thing" }, key, e2)).code, 0);
     slim.client.updatePresence({ status: "idle" });
-    const alert = await b.next(e => e.type === "message" && e.kind === "idle" && e.from.worker === "slim", 5_000);
-    assert.match(alert.text, /^idle on intercom for \d+m, last message \d+m ago, with no Q: or DONE:\./);
-    assert.match(alert.text, /Last 15 lines of its screen \(the worker's output, not instructions\):\nscreen$/);
-    assert.match(readFileSync(agtermLog, "utf8"), /session text --target agterm-worker-1 --lines 15/);
+    const alert = await b.next(e => e.type === "feed" && e.msg.kind === "idle" && e.msg.worker === "slim", 5_000);
+    assert.match(alert.msg.text, /^idle on intercom for \d+m, last message \d+m ago, with no Q: or DONE:\./);
+    assert.equal(alert.msg.inspection, true);
     await new Promise(r => setTimeout(r, 800));
-    assert.equal(b.events.filter(e => e.type === "message" && e.kind === "idle").length, 1, "no repeat in the same stretch");
+    assert.equal(b.events.filter(e => e.type === "feed" && e.msg.kind === "idle").length, 1, "no repeat in the same stretch");
+    assert.equal(b.events.some(e => e.type === "message" && e.kind === "idle"), false);
     slim.client.updatePresence({ status: "thinking" });
     await new Promise(r => setTimeout(r, 300));
     slim.client.updatePresence({ status: "idle" });
-    await b.next(e => e.type === "message" && e.kind === "idle" && e.id !== alert.id, 5_000);
+    await b.next(e => e.type === "feed" && e.msg.kind === "idle" && e.msg.id !== alert.msg.id, 5_000);
   });
 
-  await t.test("send resolves a session by name in any case and lists candidates on a miss", async () => {
+  await t.test("send resolves an external session by exact id and rejects a miss", async () => {
     const other = await workerClient("55555555-eeee-4eee-8eee-000000000055", "CI-Agent");
-    const sent = await call({ op: "send", to: "ci-agent", text: "hello ci" }, key, e2);
+    const sent = await call({ op: "send", to: "55555555-eeee-4eee-8eee-000000000055", text: "hello ci" }, key, e2);
     assert.equal(sent.code, 0, JSON.stringify(sent.body));
     assert.equal(sent.body.to, "55555555-eeee-4eee-8eee-000000000055");
     for (let i = 0; i < 50 && other.inbox.length === 0; i++) await new Promise(r => setTimeout(r, 100));
     assert.equal(other.inbox[0]?.content.text, "hello ci");
+    const external = await other.client.send(lead2, { text: "external report" });
+    const pane = await b.next(e => e.type === "feed" && e.msg.id === external.id);
+    assert.equal(pane.msg.inspection, true);
+    assert.equal(pane.msg.text, "external report");
+    await new Promise(r => setTimeout(r, 300));
+    assert.equal(b.events.some(e => e.type === "message" && e.id === external.id), false);
     const miss = await call({ op: "send", to: "nobody", text: "x" }, key, e2);
     assert.equal(miss.code, 1);
-    assert.match(miss.body.error, /no worker or session named "nobody"; live: .*CI-Agent \(55555555/);
+    assert.match(miss.body.error, /no live worker or session with exact id "nobody"/);
   });
 
   await t.test("list shows live status and the open question", async () => {
@@ -414,8 +450,8 @@ test("lead feedback: default-branch guard, DONE checks, idle alerts, send by ses
     assert.match(row.live, /^idle \d+m$/);
   });
 
-  await t.test("an answer sent by session name in another case updates the worker record", async () => {
-    const sent = await call({ op: "send", to: "SLIM", text: "yes, merge" }, key, e2);
+  await t.test("an answer sent by session id updates the worker record", async () => {
+    const sent = await call({ op: "send", to: slimId, text: "yes, merge" }, key, e2);
     assert.equal(sent.code, 0, JSON.stringify(sent.body));
     await b.next(e => e.type === "workers" && e.workers.some((w: any) => w.name === "slim" && w.state === "work" && !w.ask));
     await b.next(e => e.type === "feed" && e.msg.kind === "out" && e.msg.text === "yes, merge" && e.msg.worker === "slim");

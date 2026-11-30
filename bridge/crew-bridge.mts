@@ -75,7 +75,7 @@ async function serve(key: string, leadName: string) {
   };
   const client = new Client();
   const crew = createCrew(dir, {
-    key, leadName, emit, client, agterm, git, now: Date.now,
+    key, leadName, leadCwd: process.cwd(), emit, client, agterm, git, now: Date.now,
     agtermSession: process.env.AGTERM_SESSION_ID,
     defaultModel: process.env.PI_CREW_DEFAULT_MODEL,
     exitCheckMs: EXIT_CHECK_MS,

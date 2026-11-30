@@ -15,6 +15,8 @@ export type CrewWorker = {
   n: number
   /** Unique identity for this spawn; stable across bridge restarts. Legacy workers can lack it until respawn. */
   runId?: string
+  /** True when the broker address belongs only to this run, not to the reusable worker name. */
+  runScoped?: true
   /** The latest task explicitly assigned to this run. */
   task?: { text: string; at: number }
   group?: string
@@ -23,8 +25,8 @@ export type CrewWorker = {
   startedAt: number
   lastAt: number
   last?: CrewPreview
-  /** The open question, until the lead answers it. */
-  ask?: CrewPreview
+  /** The open question. The protocol bit is present only for questions with a verified sender. */
+  ask?: CrewPreview & { expectsReply?: boolean }
   /** When the lead was last told this worker sits idle; one alert per idle stretch. */
   alertedAt?: number
 }
@@ -33,10 +35,15 @@ export type CrewWorker = {
 export type CrewMsg = {
   id: string
   at: number
-  kind: 'ask' | 'done' | 'report' | 'out'
+  kind: 'ask' | 'done' | 'report' | 'out' | 'idle'
   text: string
   worker?: string
   peer: string
+  senderId?: string
+  cwd?: string
+  expectsReply?: boolean
+  /** Kept for inspection, not delivered into prompt context. */
+  inspection?: boolean
   replyTo?: string
   /** The worker run and sender identity are absent on legacy feed records. */
   runId?: string
@@ -49,7 +56,7 @@ export type CrewHistory = { name: string; runId?: string; messages: CrewMsg[]; h
 
 /** A request to the bridge's control socket: `crew-bridge call --key <k> '<json>'`. */
 export type CrewRequest =
-  | { op: 'list' }
+  | { op: 'list'; scope?: 'crew' | 'related' | 'all' }
   | { op: 'send'; to: string; text: string; replyTo?: string; task?: string }
   | { op: 'history'; name: string; runId?: string; before?: string; limit?: number }
   | { op: 'spawn'; name: string; cwd: string; model?: string; task?: string; group?: string; allowDefaultBranch?: boolean }
@@ -57,10 +64,12 @@ export type CrewRequest =
   | { op: 'read'; name: string }
   | { op: 'focus'; name: string }
   | { op: 'ack'; id: string }
+  | { op: 'park'; id: string }
 
 export type CrewInboundBase = {
   type: 'message'
   runId?: string
+  replay?: boolean
   from: { id: string; name?: string; cwd: string; worker?: string }
   id: string
   replyTo?: string
@@ -69,17 +78,14 @@ export type CrewInboundBase = {
   receivedAt?: number
 }
 
-/** A report the bridge hands the lead: `idle` is the bridge's own alert; only `done` carries `checks`. */
+/** A report the bridge hands the lead. Only `done` carries `checks`. */
 export type CrewInbound =
-  | (CrewInboundBase & { kind: Exclude<CrewMsg['kind'], 'done'> | 'idle' })
+  | (CrewInboundBase & { kind: Exclude<CrewMsg['kind'], 'done'> })
   | (CrewInboundBase & {
       kind: 'done'
       /** What the bridge found checking the worker's claims against git. */
       checks?: { ok: boolean; notes: string[] }
     })
-
-/** A live intercom session in the roster, as the bridge publishes it (the lead itself left out). */
-export type CrewSession = { id: string; name?: string; status?: string; cwd?: string; model?: string; worker?: string }
 
 export type CrewInbox = { awaitingAck: number; oldestAt?: number }
 export type CrewDelivery = { bridge: 'starting' | 'connected' | 'reconnecting' | 'stopped'; inbox?: CrewInbox; deferred: number; ackDelayed: number }
@@ -91,12 +97,12 @@ export type BridgeEvent =
   | { type: 'workers'; workers: CrewWorker[] }
   | { type: 'feed'; msg: CrewMsg }
   | { type: 'feedset'; feed: CrewMsg[] }
-  | { type: 'roster'; sessions: CrewSession[] }
   | { type: 'error'; error: string }
   | CrewInbound
 
 export type CrewView = {
   sel?: string
+  inspecting?: boolean
   runId?: string
   collapsed: string[]
   expanded: string[]
@@ -164,7 +170,7 @@ declare module 'claude-code' {
       /** Ids of worker messages the lead already has: a replay after a reload is skipped. */
       seen: Shaped<string[]>
       /** Progress reports waiting for the next turn. */
-      held: Shaped<CrewInbound[]>
+      held: Shaped<{ owner: string; items: CrewInbound[] }>
       delivery: Shaped<CrewDelivery>
     }
   }

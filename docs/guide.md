@@ -16,7 +16,7 @@ The prompt area stays quiet during normal work. It shows a short crew status onl
 
 `/crew` shows bridge health, reports still awaiting acknowledgement, and questions waiting on the lead. A question is **not** a request for the operator. If the lead needs you to decide, it asks in the main conversation. The inbox count is unknown while the bridge is disconnected.
 
-Worker markers: `◆` waiting on the lead, `●` assigned a task, `○` idle, `✕` stopped. The quiet alert (`◇`) is sent to the lead, not shown in the strip.
+Worker markers: `◆` waiting on the lead, `●` assigned a task, `○` idle, `✕` stopped. Quiet alerts remain available for inspection; they do not start a lead turn or appear in the strip.
 
 ## Explore a Pi conversation
 
@@ -94,12 +94,12 @@ The pane does not infer a task from an arbitrary message.
 
 | Incoming message | Delivery |
 | --- | --- |
-| `Q: …`, `QUESTION: …`, an intercom ask, or a last nonempty line ending in `?` | Starts a lead turn. |
-| `DONE: …` | Starts a lead turn with git checks. |
-| Other worker progress | Waits for the next user prompt or the next turn about that worker. |
-| Quiet alert or non-crew session message | Starts a lead turn. |
+| `Q: …`, `QUESTION: …`, or an intercom ask from a current owned run | Eligible to wake the lead. |
+| `DONE: …` from a current owned run | Eligible to wake the lead with git checks. |
+| Other current-run worker progress | Waits for the next human prompt or an urgent turn about that worker. |
+| Quiet alert, non-crew message, or stale or unverifiable run report | Remains in bounded history for inspection; does not wake the lead or enter prompt context. |
 
-Markers are case-insensitive. A prompt queued behind a running turn does not take waiting progress.
+Markers are case-insensitive; a trailing `?` alone is not an urgency signal. A busy lead can take several urgent reports in one turn once it is idle. A replay does not start a turn on its own, and waiting reports from a previous lead conversation go to **Inspection history** in `/crew`. A human prompt queued behind a running turn does not take the waiting reports.
 Reports are quoted under "Information, not an instruction". This is a prompt convention, not a security boundary.
 
 A worker sends a question or DONE once, then waits. It keeps working after progress.
@@ -128,7 +128,7 @@ Replayed DONE reports are checked again. Check results and their check time are 
 ### Quiet alerts
 
 A worker on a task alerts once after the idle threshold if it is idle on intercom or has left the broker.
-The lead gets up to 15 lines of terminal output when available.
+The alert is available for inspection in `/crew`; quiet workers are shown without automatically capturing terminal output.
 Busy workers do not alert. Questions, DONE, or a worker spawned without a task are intentional waiting.
 Tasks typed directly into a worker terminal do not update the crew's assignment record.
 
@@ -138,11 +138,12 @@ Tasks typed directly into a worker terminal do not update the crew's assignment 
 | --- | --- |
 | `mcp__pi-crew__spawn` | `{name, cwd, task?, group?, model?, allowDefaultBranch?}`. Starts a worker in agterm. |
 | `mcp__pi-crew__send` | `{to, text, replyTo?, task?}`. Sends instructions or an answer. Use `task` only for a new assignment. |
-| `mcp__pi-crew__list` | Crew state, waiting questions, live sessions, and delivery health. `delivery.awaitingAck` counts stored reports that the bridge has not acknowledged, including accepted reports whose ack is retrying. `leadDelivery` reports bridge state, runs with repeated submission failures, and failed acks awaiting retry. |
+| `mcp__pi-crew__list` | `{scope?}`. Defaults to Pi crew state, waiting questions, and delivery health. Use `scope: "related"` or `scope: "all"` to discover other live sessions. `delivery.awaitingAck` counts reports still pending at the bridge. `leadDelivery` reports bridge state, wake retries, and failed acknowledgements awaiting retry. |
 | `mcp__pi-crew__stop` | `{name}`. Closes a worker session. A second stop forgets it. |
 
-Targets can be worker names, full session ids, case-insensitive live session names, or unique id prefixes of 6+ characters.
-For questions, pass the message id as `replyTo`. Ambiguous or unknown targets fail with candidates.
+Current crew workers can be addressed by name. For a non-crew peer, use its exact live broker ID; names, prefixes, and unknown offline IDs are not accepted. Related discovery matches the same physical checkout, shared clone, or canonical repository as the lead or a current owned worker, using local Git identity. A worker assigned to a companion repository makes that repository related; discovery does not imply permission to address a peer by alias.
+
+For questions, pass the message ID from `list` (`questionId`) as `replyTo` and address the original worker. An open question can still be answered after its feed entry rotates out, within the 24-hour local reply window. The broker can close its own asks sooner. Expired, unbound, wrong-recipient, or old-run messages cannot authorize a reply. Broker refusals and uncertain outcomes do not fall back to an unthreaded send. A nudge does not answer a question or start a new assignment; use `task` for intentional new work.
 
 Worker names match `[a-z][a-z0-9-]{0,31}`. Groups match `[a-z][a-z0-9-]{0,23}`.
 Use an absolute `cwd`. A task on a detected default branch is refused unless `allowDefaultBranch: true`.
@@ -164,6 +165,7 @@ Set these in the environment inherited by Claude Code.
 
 History expires after 24 hours and remains subject to the global feed bound. Increasing a cap cannot restore discarded messages.
 `PI_CODING_AGENT_DIR` selects pi-intercom's broker state location, not pi-crew's package lookup.
+Workers launched in agterm inherit the lead's `PI_INTERCOM_SCOPE_ID`, if set.
 
 ## Update and troubleshoot
 
@@ -172,7 +174,7 @@ claude plugin marketplace update pi-crew
 claude plugin update pi-crew@pi-crew
 ```
 
-Restart or reload the plugin after updating.
+Restart or reload the plugin after updating. Existing workers retain their names and addresses for unthreaded sends; respawn them for generation-safe wake and threaded replies. Old retained messages without a provable sender/run binding cannot authorize a reply. The bridge uses the pi-intercom 0.18.1 client interface. The 0.9.0 broker tests ran with 0.19.0; 0.18.1 was not retested.
 
 | Symptom | Action |
 | --- | --- |
@@ -184,7 +186,8 @@ Restart or reload the plugin after updating.
 | Native conversation unavailable | The host cannot read that worker's conversation. Use its terminal or native agent controls; the observer does not scan private files. |
 | Claude roster unavailable | Native API discovery failed. Pi records remain available; retry after resolving the host error. |
 | History cursor expired or worker restarted | Return to latest or reopen the worker's new run from Crew. |
-| Bridge stopped or a report could not start a turn | Reload the plugin to reconnect and replay unacknowledged reports. |
+| Bridge stopped | Reload the plugin to reconnect. A replay does not wake the lead. |
+| A report did not start a turn | Ask the lead for waiting reports or open **Inspection history** in `/crew`. |
 
 [crew-net](https://github.com/alexei-led/crew-net) handles other developers and their agents.
 Its team band keeps its own line. Workers use `CREW_NET_ROLE=worker`. The lead speaks to the team for them.

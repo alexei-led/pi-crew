@@ -1,6 +1,6 @@
 // Native Claude observation is independent of Pi transport and never delivers model context.
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface as Engine, On } from 'claude-code'
+import type { EngineInterface as Engine, On, TurnCompleteInput, TurnCompleteResult } from 'claude-code'
 import type { ClaudeCrew, ClaudeMsg, ClaudeView, ClaudeWorker } from '../types'
 import { claudeMessage, claudeRoster, claudeText, observeClaude, resolveClaude } from './model'
 
@@ -143,6 +143,21 @@ export async function startClaude($: Engine) {
   void refreshLoop($).catch(error => problem($, error))
 }
 
+export async function startClaudeTurn($: Engine) {
+  if (enabled) await refreshClaude($)
+}
+
+export async function completeClaudeTurn($: Engine, e: TurnCompleteInput, next: (e: TurnCompleteInput) => Promise<TurnCompleteResult>) {
+  const sessionId = enabled ? await owner($) : ''
+  const generation = sessionId ? (await read($, crew)).workers.find(w => w.id === e.agentId)?.generation : undefined
+  const result = await next(e)
+  if (sessionId && e.agentId) {
+    await refreshClaude($)
+    if (e.answer) await record($, sessionId, { worker: e.agentId, sender: 'worker', kind: 'result', text: e.answer }, 'turn-' + e.turnId, generation)
+  }
+  return result
+}
+
 export function registerClaude(on: On) {
   on('agent.spawn', async ($, e, next) => {
     const sessionId = enabled ? await owner($) : ''
@@ -174,23 +189,6 @@ export function registerClaude(on: On) {
     await refreshClaude($)
     return result
   }).catch(($, e, next) => next(e))
-
-  on('turn.start', async ($, e, next) => {
-    const result = await next(e)
-    if (enabled && e.agentId) await refreshClaude($)
-    return result
-  })
-
-  on('turn.complete', async ($, e, next) => {
-    const sessionId = enabled ? await owner($) : ''
-    const generation = sessionId ? (await read($, crew)).workers.find(w => w.id === e.agentId)?.generation : undefined
-    const result = await next(e)
-    if (sessionId && e.agentId) {
-      await refreshClaude($)
-      if (e.answer) await record($, sessionId, { worker: e.agentId, sender: 'worker', kind: 'result', text: e.answer }, 'turn-' + e.turnId, generation)
-    }
-    return result
-  })
 
   on('session.send', async ($, e, next) => {
     const sessionId = enabled ? await owner($) : ''
