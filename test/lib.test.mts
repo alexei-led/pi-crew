@@ -56,15 +56,18 @@ test("launchScript passes hostile values through the shell unchanged", () => {
   const cwd = join(dir, `it's $(touch pwned) "q" \`x\``);
   execFileSync("mkdir", ["-p", cwd]);
   const fake = join(dir, "fake-pi");
-  writeFileSync(fake, '#!/bin/sh\nprintf "%s\\n" "$PWD" "$PI_INTERCOM_STABLE_ID" "$CREW_NET_ROLE" "$@"\n');
+  writeFileSync(fake, '#!/bin/sh\nprintf "%s\\n" "$PWD" "$PI_INTERCOM_STABLE_ID" "$PI_INTERCOM_SCOPE_ID" "$CREW_NET_ROLE" "$@"\n');
   chmodSync(fake, 0o755);
   const worker = { name: "api", id: "id-1", cwd, model: "router/x; echo boom" };
   const brief = join(dir, "brief $x.md");
   const script = join(dir, "launch.sh");
-  writeFileSync(script, launchScript(worker, brief, { PATH: process.env.PATH, PI_CREW_PI_COMMAND: fake }));
-  const out = execFileSync("sh", [script], { encoding: "utf8", cwd: dir }).trim().split("\n");
-  assert.deepEqual(out.slice(1), ["id-1", "worker", "--model", "router/x; echo boom", "--name", "api", `@${brief}`]);
-  assert.equal(realpathSync(out[0]!), realpathSync(cwd));
+  const scope = `scope'$(touch pwned)`;
+  for (const expected of [scope, undefined]) {
+    writeFileSync(script, launchScript(worker, brief, { PATH: process.env.PATH, PI_CREW_PI_COMMAND: fake, PI_INTERCOM_SCOPE_ID: expected }));
+    const out = execFileSync("sh", [script], { encoding: "utf8", cwd: dir, env: { ...process.env, PI_INTERCOM_SCOPE_ID: "unrelated-scope" } }).trim().split("\n");
+    assert.deepEqual(out.slice(1), ["id-1", expected ?? "", "worker", "--model", "router/x; echo boom", "--name", "api", `@${brief}`]);
+    assert.equal(realpathSync(out[0]!), realpathSync(cwd));
+  }
   assert.throws(() => execFileSync("test", ["-e", join(dir, "pwned")]));
 });
 
@@ -75,7 +78,7 @@ test("classify reads the Q:/DONE: markers, an intercom ask and a trailing questi
     ["DONE: shipped", false, "done", "shipped"],
     ["done:shipped", false, "done", "shipped"],
     ["tests pass", false, "report", "tests pass"],
-    ["found 3 bugs.\nfix them all?", false, "ask", "found 3 bugs.\nfix them all?"],
+    ["found 3 bugs.\nfix them all?", false, "report", "found 3 bugs.\nfix them all?"],
     ["is it? no, it is fine", false, "report", "is it? no, it is fine"],
     ["plain", true, "ask", "plain"],
     ["  Q:   spaced  ", false, "ask", "spaced"],
@@ -98,8 +101,10 @@ test("worker state: ask opens and stays open until the lead answers; done goes i
   assert.deepEqual([w.state, w.ask?.text, w.unread], ["ask", "which db?", 2]);
   w = applyIn(w, msg("done", "finished"));
   assert.deepEqual([w.state, w.ask?.text], ["ask", "which db?"]);
-  w = applyOut(w, msg("out", "postgres"));
-  assert.deepEqual([w.state, w.ask, w.unread, w.last?.text], ["work", undefined, 0, "you: postgres"]);
+  w = applyOut(w, msg("out", "unrelated"));
+  assert.equal(w.state, "ask");
+  w = applyOut(w, { ...msg("out", "postgres"), replyTo: "which db?" });
+  assert.deepEqual([w.state, w.ask, w.unread, w.last?.text], ["work", undefined, 3, "you: postgres"]);
   w = applyIn(w, msg("done", "all good"));
   assert.equal(w.state, "idle");
   const gone = { ...base, state: "gone" as const };
@@ -114,7 +119,8 @@ test("progress never puts a worker to work: a worker without a task, or one that
   assert.deepEqual([ready.state, ready.unread], ["idle", 1]);
   assert.equal(idleDue({ ...ready, agtermSession: "s1" }, { status: "idle", since: 0 }, 3_600_000, 60_000), false, "no quiet alert for it");
   assert.equal(applyIn(applyIn(base, msg("done", "finished")), msg("report", "pushed too")).state, "idle");
-  assert.equal(applyOut(ready, msg("out", "first task")).state, "work");
+  assert.equal(applyOut(ready, msg("out", "hello")).state, "idle");
+  assert.equal(applyOut(ready, msg("out", "first task"), true).state, "work");
 });
 
 test("upgrade numbers 0.1 records in file order and keeps numbers already set", () => {
@@ -356,18 +362,12 @@ test("resolveTarget: worker, exact id, session name in any case, unique id prefi
     { id: "33333333-dddd-4ddd-8ddd-000000000004", name: "twin" },
   ];
   assert.deepEqual(resolveTarget("api", [api], sessions), { id: api.id, worker: api });
-  const withApi = [...sessions, { id: api.id, name: "api" }];
-  for (const to of ["API", api.id, "111111"]) assert.deepEqual(resolveTarget(to, [api], withApi), { id: api.id, worker: api }, `${to} reaches the worker record`);
+  assert.deepEqual(resolveTarget(api.id, [api], sessions), { id: api.id, worker: api });
   assert.equal(resolveTarget(sessions[0]!.id, [api], sessions).id, sessions[0]!.id);
-  assert.equal(resolveTarget("ci-agent", [api], sessions).id, sessions[0]!.id);
-  assert.equal(resolveTarget("222222", [api], sessions).id, sessions[0]!.id);
-  const offline = "44444444-eeee-4eee-8eee-000000000005";
-  assert.equal(resolveTarget(offline, [api], sessions).id, offline, "a full id passes through for the broker to queue");
-  assert.throws(() => resolveTarget("twin", [api], sessions), /names 2 sessions: twin \(33333333-cccc.*twin \(33333333-dddd/);
-  assert.throws(() => resolveTarget("333333", [api], sessions), /prefix of 2 ids/);
-  assert.throws(() => resolveTarget("22222", [api], sessions), /no worker or session named "22222"/, "short prefixes do not match");
-  assert.throws(() => resolveTarget("nobody", [api], sessions), /no worker or session named "nobody"; live: CI-Agent \(/);
-  assert.throws(() => resolveTarget("nobody", [], []), /live: none/);
+  for (const to of ["API", "111111", "ci-agent", "222222", "twin", "44444444-eeee-4eee-8eee-000000000005"]) {
+    assert.throws(() => resolveTarget(to, [api], sessions), /no live worker or session/);
+  }
+  assert.throws(() => resolveTarget("api", [{ ...api, state: "gone" }], sessions), /no live worker or session/);
 });
 
 test("parseDone reads the report fields; the last of each wins over a body line that looks like one", () => {

@@ -10,7 +10,7 @@ import { readLines, stableId, type Git, type SessionInfo } from "../bridge/lib.m
 import type { BridgeEvent } from "../types/index.d.ts";
 
 const KEY = "pane-1";
-const API_ID = stableId("pi-crew-worker", KEY, "api");
+const LEGACY_API_ID = stableId("pi-crew-worker", KEY, "api");
 const NO_SESSION = Object.assign(new Error("exit 1"), { stdout: '{"ok":false,"error":"no such session: s1"}' });
 
 type Setup = {
@@ -26,6 +26,7 @@ type Setup = {
   agtermFails: Map<string, unknown>;
   gitOut: Map<string, string>;
   sendResults: Array<{ delivered: boolean; id?: string; reason?: string; code?: string }>;
+  spawnedIds: Map<string, string>;
 };
 
 function setup(options: { dir?: string; deps?: Partial<CrewDeps> } = {}): Setup {
@@ -65,11 +66,22 @@ function setup(options: { dir?: string; deps?: Partial<CrewDeps> } = {}): Setup 
     exitCheckMs: 0,
     ...options.deps,
   });
-  return { dir, crew, events, agtermCalls, sent, receipts, sessions, clock, agtermFails, gitOut, sendResults };
+  const spawnedIds = new Map<string, string>();
+  const handle = crew.handle;
+  crew.handle = async request => {
+    const result = await handle(request);
+    if ("worker" in result) {
+      const worker = result.worker as { name: string; id: string };
+      spawnedIds.set(worker.name, worker.id);
+    }
+    return result;
+  };
+  return { dir, crew, events, agtermCalls, sent, receipts, sessions, clock, agtermFails, gitOut, sendResults, spawnedIds };
 }
 
 const eventsOf = <T extends BridgeEvent["type"]>(s: Setup, type: T) => s.events.filter((e): e is Extract<BridgeEvent, { type: T }> => e.type === type);
 const lastWorkers = (s: Setup) => eventsOf(s, "workers").at(-1)!.workers;
+const apiId = (s: Setup) => s.spawnedIds.get("api")!;
 const errors = (s: Setup) => eventsOf(s, "error").map(e => e.error);
 const json = (dir: string, name: string) => JSON.parse(readFileSync(join(dir, name), "utf8"));
 const peer = (id: string, name = "api"): Peer => ({ id, name, cwd: "/work" });
@@ -89,9 +101,11 @@ test("spawn records the worker, writes brief and launcher, opens the agterm sess
     group: "backend",
   })) as { worker: any };
   assert.deepEqual(
-    [worker.id, worker.model, worker.n, worker.group, worker.state, worker.agtermSession],
-    [API_ID, "test/model", 1, "backend", "work", "s1"],
+    [worker.model, worker.n, worker.group, worker.state, worker.agtermSession],
+    ["test/model", 1, "backend", "work", "s1"],
   );
+  assert.match(worker.id, /^[0-9a-f-]{36}$/);
+  assert.notEqual(worker.id, LEGACY_API_ID);
   assert.equal(typeof worker.runId, "string");
   assert.deepEqual(worker.task, { text: "build it", at: s.clock.at });
   assert.equal(worker.last.text, "you: build it");
@@ -150,7 +164,7 @@ test("send tasks update only when explicitly named and delivered", async () => {
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w", task: "initial task" });
   const initialTask = lastWorkers(s)[0]!.task;
-  s.crew.onMessage(peer(API_ID), incoming("r1", "progress"));
+  s.crew.onMessage(peer(apiId(s)), incoming("r1", "progress"));
   assert.equal(lastWorkers(s)[0]!.unread, 1);
   const reply = (await s.crew.handle({ op: "send", to: "api", text: "ordinary reply" })) as {
     to: string;
@@ -158,12 +172,12 @@ test("send tasks update only when explicitly named and delivered", async () => {
   };
   assert.deepEqual(
     [reply.to, reply.delivered, s.sent],
-    [API_ID, true, [{ to: API_ID, text: "ordinary reply" }]],
+    [apiId(s), true, [{ to: apiId(s), text: "ordinary reply" }]],
   );
   let w = lastWorkers(s)[0]!;
   assert.deepEqual(
     [w.state, w.unread, w.last!.text, w.task],
-    ["work", 0, "you: ordinary reply", initialTask],
+    ["work", 1, "you: ordinary reply", initialTask],
   );
   assert.deepEqual(
     [eventsOf(s, "feed").at(-1)!.msg.sender, eventsOf(s, "feed").at(-1)!.msg.runId],
@@ -193,7 +207,7 @@ test("history pages chronologically with exclusive cursors and never changes inb
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   for (let i = 1; i <= 12; i++)
-    s.crew.onMessage(peer(API_ID), incoming(`h${String(i).padStart(2, "0")}`, `message ${i}`));
+    s.crew.onMessage(peer(apiId(s)), incoming(`h${String(i).padStart(2, "0")}`, `message ${i}`));
   const workersBefore = readFileSync(join(s.dir, "workers.json"), "utf8");
   const inboxBefore = readFileSync(join(s.dir, "inbox.json"), "utf8");
   const feedBefore = readFileSync(join(s.dir, "feed.jsonl"), "utf8");
@@ -247,7 +261,7 @@ test("history reads older data beyond the 200-message UI replay cap", async () =
   const s = setup({ deps: { historyLimit: 500 } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   for (let i = 1; i <= 210; i++)
-    s.crew.onMessage(peer(API_ID), incoming(`m${String(i).padStart(3, "0")}`, `message ${i}`));
+    s.crew.onMessage(peer(apiId(s)), incoming(`m${String(i).padStart(3, "0")}`, `message ${i}`));
   s.crew.ready();
   assert.equal(eventsOf(s, "ready")[0]!.feed.length, 200);
   const page = (await s.crew.handle({ op: "history", name: "api", before: "m210", limit: 50 })) as {
@@ -263,7 +277,7 @@ test("history rejects expired or unknown cursors and a requested run that is not
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   const oldRunId = lastWorkers(s)[0]!.runId;
-  s.crew.onMessage(peer(API_ID), incoming("old", "old message"));
+  s.crew.onMessage(peer(apiId(s)), incoming("old", "old message"));
   await s.crew.handle({ op: "stop", name: "api" });
   const spawned = (await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" })) as {
     worker: { runId: string };
@@ -277,7 +291,7 @@ test("history rejects expired or unknown cursors and a requested run that is not
     s.crew.handle({ op: "history", name: "api", before: "old" }),
     /cursor.*(retained|unknown|history)/i,
   );
-  s.crew.onMessage(peer(API_ID), incoming("fresh", "fresh message"));
+  s.crew.onMessage(peer(apiId(s)), incoming("fresh", "fresh message"));
   s.clock.at += 25 * 60 * 60_000;
   s.crew.prune();
   await assert.rejects(
@@ -290,7 +304,7 @@ test("history keeps legacy messages and unknown legacy senders until the worker 
   const dir = mkdtempSync(join(tmpdir(), "pi-crew-unit-"));
   const legacy = {
     name: "api",
-    id: API_ID,
+    id: LEGACY_API_ID,
     cwd: "/w",
     model: "m",
     n: 1,
@@ -337,7 +351,7 @@ test("history keeps legacy messages and unknown legacy senders until the worker 
 test("history retention honors a configured per-run cap and the 24-hour expiry", async () => {
   const s = setup({ deps: { historyLimit: 2 } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
-  for (let i = 1; i <= 3; i++) s.crew.onMessage(peer(API_ID), incoming(`r${i}`, `message ${i}`));
+  for (let i = 1; i <= 3; i++) s.crew.onMessage(peer(apiId(s)), incoming(`r${i}`, `message ${i}`));
   s.crew.prune();
   const history = (await s.crew.handle({ op: "history", name: "api" })) as {
     messages: Array<{ id: string }>;
@@ -356,30 +370,28 @@ test("history retention honors a configured per-run cap and the 24-hour expiry",
   );
 });
 
-test("a Q: report opens a question, the reply closes it; an ask is answered with replyTo until the broker drops it", async () => {
+test("a Q: report opens a question; an ask reply is not retried when the broker rejects it", async () => {
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
-  s.crew.onMessage(peer(API_ID), incoming("q1", "Q: drop the table?"));
-  s.crew.onMessage(peer(API_ID), incoming("a1", "which port?", { expectsReply: true }));
+  s.crew.onMessage(peer(apiId(s)), incoming("q1", "Q: drop the table?"));
+  s.crew.onMessage(peer(apiId(s)), incoming("a1", "which port?", { expectsReply: true }));
   assert.deepEqual(s.receipts, ["q1", "a1"]);
   const asked = lastWorkers(s)[0]!;
   assert.deepEqual([asked.state, asked.ask!.text, asked.unread], ["ask", "which port?", 2]);
-  assert.deepEqual(Object.keys(json(s.dir, "asks.json")), ["a1"], "only the intercom ask is answerable with replyTo");
   assert.deepEqual(json(s.dir, "inbox.json").map((m: any) => m.id), ["q1", "a1"]);
 
   await s.crew.handle({ op: "send", to: "api", text: "8080", replyTo: "a1" });
-  assert.deepEqual(s.sent[0], { to: API_ID, text: "8080", replyTo: "a1" });
-  assert.deepEqual(json(s.dir, "asks.json"), {});
+  assert.deepEqual(s.sent[0], { to: apiId(s), text: "8080", replyTo: "a1" });
   assert.deepEqual([lastWorkers(s)[0]!.state, lastWorkers(s)[0]!.ask], ["work", undefined]);
 
-  s.crew.onMessage(peer(API_ID), incoming("a2", "which host?", { expectsReply: true }));
+  s.crew.onMessage(peer(apiId(s)), incoming("a2", "which host?", { expectsReply: true }));
   s.sendResults.push({ delivered: false, code: "E_REPLY_TARGET" });
-  await s.crew.handle({ op: "send", to: "api", text: "localhost", replyTo: "a2" });
-  assert.deepEqual(s.sent.slice(-2), [{ to: API_ID, text: "localhost", replyTo: "a2" }, { to: API_ID, text: "localhost" }]);
-  assert.deepEqual(json(s.dir, "asks.json"), {});
+  await assert.rejects(s.crew.handle({ op: "send", to: "api", text: "localhost", replyTo: "a2" }), /E_REPLY_TARGET/);
+  assert.deepEqual(s.sent.slice(1), [{ to: apiId(s), text: "localhost", replyTo: "a2" }]);
+  assert.equal(lastWorkers(s)[0]!.ask?.text, "which host?");
 });
 
-test("a message seen twice is stored once but receipted both times; ack drops it from the inbox", async () => {
+test("an unmanaged message seen twice is inspected once and receipted both times, without entering the inbox", async () => {
   const s = setup();
   s.crew.onMessage(peer("stranger-id", "ci"), incoming("m1", "hello"));
   s.crew.onMessage(peer("stranger-id", "ci"), incoming("m1", "hello"));
@@ -387,37 +399,37 @@ test("a message seen twice is stored once but receipted both times; ack drops it
   assert.equal(eventsOf(s, "feed").length, 1);
   assert.equal(eventsOf(s, "feed")[0]!.msg.peer, "ci");
   assert.equal(eventsOf(s, "feed")[0]!.msg.sender, undefined, "unmanaged sessions have no inferred sender role");
-  assert.equal(json(s.dir, "inbox.json").length, 1);
+  assert.equal(eventsOf(s, "feed")[0]!.msg.inspection, true);
+  assert.equal(existsSync(join(s.dir, "inbox.json")), false);
   assert.deepEqual(await s.crew.handle({ op: "ack", id: "m1" }), { acked: "m1" });
-  assert.deepEqual(json(s.dir, "inbox.json"), []);
 });
 
 test("unread counts what the lead does not have yet: an ack lowers it, never below what still waits", async () => {
   const s = setup({ deps: { idleMs: 60_000 } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w", task: "t" });
   const unread = () => lastWorkers(s)[0]!.unread;
-  s.crew.onMessage(peer(API_ID), incoming("p1", "step 1"));
-  s.crew.onMessage(peer(API_ID), incoming("p2", "step 2"));
+  s.crew.onMessage(peer(apiId(s)), incoming("p1", "step 1"));
+  s.crew.onMessage(peer(apiId(s)), incoming("p2", "step 2"));
   assert.equal(unread(), 2);
   await s.crew.handle({ op: "ack", id: "p1" });
   assert.equal(unread(), 1, "the lead has p1");
   await s.crew.handle({ op: "ack", id: "p1" });
   assert.equal(unread(), 1, "an ack twice changes nothing");
   await s.crew.handle({ op: "read", name: "api" });
-  s.crew.onMessage(peer(API_ID), incoming("p3", "step 3"));
+  s.crew.onMessage(peer(apiId(s)), incoming("p3", "step 3"));
   await s.crew.handle({ op: "ack", id: "p2" });
   assert.equal(unread(), 1, "p3 arrived after the user read the thread and still waits");
   s.clock.at += 5 * 60_000;
   await s.crew.checkIdle();
-  assert.ok(json(s.dir, "inbox.json").some((m: any) => m.kind === "idle"), "the quiet alert waits in the inbox");
+  assert.ok(eventsOf(s, "feed").some(e => e.msg.kind === "idle" && e.msg.inspection), "the quiet alert is inspection only");
   await s.crew.handle({ op: "ack", id: "p3" });
-  assert.equal(unread(), 0, "the quiet alert still waits and was never counted");
+  assert.equal(unread(), 0, "the quiet alert was never counted");
   assert.equal(json(s.dir, "workers.json")[0].unread, 0);
 });
 
 test("a record written before 0.5 that counts messages the lead already has is corrected at load", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pi-crew-unit-"));
-  const record = { name: "api", id: API_ID, cwd: "/w", model: "m", n: 1, state: "work", startedAt: 0, lastAt: 0 };
+  const record = { name: "api", id: LEGACY_API_ID, cwd: "/w", model: "m", n: 1, state: "work", startedAt: 0, lastAt: 0 };
   writeFileSync(join(dir, "workers.json"), JSON.stringify([{ ...record, unread: 3 }, { ...record, name: "web", id: "web-id", n: 2, unread: 2 }]));
   const waits = (id: string) => ({ type: "message", from: { id: "web-id", cwd: "/w", worker: "web" }, id, expectsReply: false, kind: "report", text: "step" });
   writeFileSync(join(dir, "inbox.json"), JSON.stringify([waits("p1"), waits("p2")]));
@@ -429,7 +441,7 @@ test("a record written before 0.5 that counts messages the lead already has is c
 test("a worker spawned without a task stays idle after its ready and raises no quiet alert", async () => {
   const s = setup({ deps: { idleMs: 60_000 } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
-  s.crew.onMessage(peer(API_ID), incoming("r1", "ready"));
+  s.crew.onMessage(peer(apiId(s)), incoming("r1", "ready"));
   assert.equal(lastWorkers(s)[0]!.state, "idle");
   s.clock.at += 60 * 60_000;
   await s.crew.checkIdle();
@@ -441,9 +453,9 @@ test("reports are held until ready, then arrive in order; a DONE carries the git
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   const head = "a".repeat(40);
   for (const [args, out] of [["rev-parse HEAD", head], ["branch --show-current", "feat/x"], ["status --porcelain", ""], ["worktree list --porcelain", "worktree /w"], ["rev-parse --show-toplevel", "/w"]]) s.gitOut.set(args!, out!);
-  s.crew.onMessage(peer(API_ID), incoming("p1", "progress"));
-  s.crew.onMessage(peer(API_ID), incoming("d1", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: bin/test\nrc: 0\nlogs: none`));
-  s.crew.onMessage(peer(API_ID), incoming("d2", "DONE: trust me"));
+  s.crew.onMessage(peer(apiId(s)), incoming("p1", "progress"));
+  s.crew.onMessage(peer(apiId(s)), incoming("d1", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: bin/test\nrc: 0\nlogs: none`));
+  s.crew.onMessage(peer(apiId(s)), incoming("d2", "DONE: trust me"));
   await new Promise(r => setTimeout(r, 20));
   assert.equal(eventsOf(s, "message").length, 0, "nothing before ready");
   s.crew.ready();
@@ -472,12 +484,13 @@ test("slow DONE checks preserve run order without delaying another sender", asyn
     return undefined;
   } } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
+  const other = (await s.crew.handle({ op: "spawn", name: "other", cwd: "/w" })) as { worker: { id: string } };
   s.crew.ready();
   const head = "a".repeat(40);
-  s.crew.onMessage(peer(API_ID), incoming("done", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: bin/test\nrc: 0\nlogs: none`));
-  s.crew.onMessage(peer(API_ID), incoming("same", "Q: same worker?"));
+  s.crew.onMessage(peer(apiId(s)), incoming("done", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: bin/test\nrc: 0\nlogs: none`));
+  s.crew.onMessage(peer(apiId(s)), incoming("same", "Q: same worker?"));
   s.clock.at += 5_000;
-  s.crew.onMessage(peer("other"), incoming("other", "Q: another sender?"));
+  s.crew.onMessage(peer(other.worker.id, "other"), incoming("other", "Q: another sender?"));
   try {
     await until(() => eventsOf(s, "message").some(e => e.id === "other"), "other sender question");
     assert.deepEqual(eventsOf(s, "message").map(e => e.id), ["other"]);
@@ -501,7 +514,7 @@ test("a DONE left in the inbox is checked again even when it already has a resul
   const outputs = [["rev-parse HEAD", head], ["branch --show-current", "feat/x"], ["status --porcelain", ""], ["worktree list --porcelain", "worktree /w"], ["rev-parse --show-toplevel", "/w"]];
   for (const [args, out] of outputs) first.gitOut.set(args!, out!);
   first.crew.ready();
-  first.crew.onMessage(peer(API_ID), incoming("d1", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: none\nrc: 0\nlogs: none`));
+  first.crew.onMessage(peer(apiId(first)), incoming("d1", `DONE: shipped\nhead: ${head}\nbranch: feat/x\ntests: none\nrc: 0\nlogs: none`));
   await until(() => eventsOf(first, "message").length === 1, "the first DONE");
   assert.deepEqual(json(dir, "inbox.json")[0].checks, { ok: true, notes: [] });
   assert.deepEqual(readLines<any>(join(dir, "feed.jsonl")).find(m => m.id === "d1").checks, { ok: true, notes: [], at: first.clock.at });
@@ -546,7 +559,7 @@ test("stop keeps the record when the close fails, and treats an already closed s
 test("checkExited marks a worker gone once it left the broker and its session is closed", async () => {
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w", task: "t" });
-  s.sessions.push({ id: API_ID });
+  s.sessions.push({ id: apiId(s) });
   await s.crew.checkExited("api");
   assert.equal(lastWorkers(s)[0]!.state, "work", "still on the broker");
   s.sessions.length = 0;
@@ -557,7 +570,7 @@ test("checkExited marks a worker gone once it left the broker and its session is
   assert.deepEqual([lastWorkers(s)[0]!.state, lastWorkers(s)[0]!.agtermSession], ["gone", undefined]);
 });
 
-test("checkIdle alerts once per idle stretch with the tail of the worker's screen", async () => {
+test("checkIdle records one inspection per idle stretch without reading the worker's screen", async () => {
   const s = setup({ deps: { idleMs: 60_000 } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w", task: "t" });
   await s.crew.checkIdle();
@@ -565,22 +578,24 @@ test("checkIdle alerts once per idle stretch with the tail of the worker's scree
   s.clock.at += 5 * 60_000;
   await s.crew.checkIdle();
   await s.crew.checkIdle();
-  s.crew.ready();
-  await until(() => eventsOf(s, "message").length === 1, "the idle alert");
-  const [alert] = eventsOf(s, "message");
-  assert.equal(alert!.kind, "idle");
-  assert.match(alert!.text, /^not on intercom; no message for 5m, last message 5m ago, with no Q: or DONE:\.\n\nLast 15 lines.*:\nscreen$/);
-  assert.deepEqual(s.agtermCalls.at(-1), ["session", "text", "--target", "s1", "--lines", "15"]);
+  const alerts = eventsOf(s, "feed").filter(e => e.msg.kind === "idle");
+  assert.equal(alerts.length, 1);
+  assert.equal(alerts[0]!.msg.inspection, true);
+  assert.match(alerts[0]!.msg.text, /^not on intercom; no message for 5m, last message 5m ago, with no Q: or DONE:\.$/);
+  assert.equal(eventsOf(s, "message").length, 0);
+  assert.equal(s.agtermCalls.some(call => call[1] === "text"), false);
 });
 
 test("list gives one row per worker and the live sessions without the lead", async () => {
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
-  s.crew.onMessage(peer(API_ID), incoming("q1", "Q: merge?"));
-  s.sessions.push({ id: API_ID, name: "api", status: "idle" }, { id: s.crew.lead.id, name: "lead" });
-  const { crew, sessions } = (await s.crew.handle({ op: "list" })) as { crew: any[]; sessions: any[] };
-  assert.deepEqual([crew[0].name, crew[0].waitingOnLead, crew[0].question, crew[0].live], ["api", true, "merge?", "idle"]);
-  assert.deepEqual(sessions.map(x => [x.id, x.worker]), [[API_ID, "api"]]);
+  s.crew.onMessage(peer(apiId(s)), incoming("q1", "Q: merge?"));
+  s.sessions.push({ id: apiId(s), name: "api", status: "idle" }, { id: s.crew.lead.id, name: "lead" });
+  const result = (await s.crew.handle({ op: "list" })) as { crew: any[]; sessions?: any[] };
+  assert.deepEqual([result.crew[0].name, result.crew[0].waitingOnLead, result.crew[0].question, result.crew[0].live], ["api", true, "merge?", "idle"]);
+  assert.equal(result.sessions, undefined);
+  const all = (await s.crew.handle({ op: "list", scope: "all" })) as { sessions: any[] };
+  assert.deepEqual(all.sessions.map(x => x.id), [apiId(s)]);
 });
 
 test("a malformed request is a clear error, not a crash, and changes nothing", async () => {
@@ -601,14 +616,12 @@ test("a corrupt state file is set aside, reported, and not overwritten by the ne
   const dir = mkdtempSync(join(tmpdir(), "pi-crew-unit-"));
   writeFileSync(join(dir, "inbox.json"), '[{"id":"d1","kind":"done"');
   writeFileSync(join(dir, "workers.json"), '{"not":"a list"}');
-  writeFileSync(join(dir, "asks.json"), '{"a1":"yesterday"}');
   const s = setup({ dir });
-  assert.equal(errors(s).length, 3);
+  assert.equal(errors(s).length, 2);
   assert.match(errors(s).join("\n"), /inbox\.json: .*; kept as inbox\.json\.bad-1000000/);
   assert.match(errors(s).join("\n"), /workers\.json: unexpected content; kept as workers\.json\.bad-1000000/);
-  assert.match(errors(s).join("\n"), /asks\.json: unexpected content; kept as asks\.json\.bad-1000000/);
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
-  s.crew.onMessage(peer(API_ID), incoming("m1", "hello"));
+  s.crew.onMessage(peer(apiId(s)), incoming("m1", "hello"));
   assert.equal(readFileSync(join(dir, "inbox.json.bad-1000000"), "utf8"), '[{"id":"d1","kind":"done"');
   assert.equal(readFileSync(join(dir, "workers.json.bad-1000000"), "utf8"), '{"not":"a list"}');
   assert.deepEqual(json(dir, "inbox.json").map((m: any) => m.id), ["m1"]);
@@ -619,7 +632,7 @@ test("a state file that is missing is empty without a fuss; worker records witho
   assert.deepEqual(errors(fresh), []);
   assert.deepEqual(readdirSync(fresh.dir), []);
   const dir = mkdtempSync(join(tmpdir(), "pi-crew-unit-"));
-  const ok = { name: "api", id: API_ID, cwd: "/w", model: "m", n: 1, state: "work", unread: 0, startedAt: 1, lastAt: 1 };
+  const ok = { name: "api", id: LEGACY_API_ID, cwd: "/w", model: "m", n: 1, state: "work", unread: 0, startedAt: 1, lastAt: 1 };
   writeFileSync(join(dir, "workers.json"), JSON.stringify([ok, { name: "ghost" }, null]));
   const s = setup({ dir });
   assert.match(errors(s)[0]!, /workers\.json: dropped 2 record\(s\) without name, id, cwd or model/);
@@ -632,7 +645,7 @@ test("a queued DONE from a previous worker run is explicitly unverified", async 
   const s = setup();
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/old" });
   const oldRun = lastWorkers(s)[0]!.runId;
-  s.crew.onMessage(peer(API_ID), incoming("old-done", "DONE: old result"));
+  s.crew.onMessage(peer(apiId(s)), incoming("old-done", "DONE: old result"));
   await s.crew.handle({ op: "stop", name: "api" });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/new" });
   assert.notEqual(lastWorkers(s)[0]!.runId, oldRun);
@@ -645,12 +658,47 @@ test("a queued DONE from a previous worker run is explicitly unverified", async 
   assert.match(done.checks?.notes.join(" ") ?? "", /previous worker run/);
 });
 
+test("park restores a rotated replay and replies never target a replacement run", async () => {
+  const s = setup({ deps: { historyLimit: 1 } });
+  await s.crew.handle({ op: "spawn", name: "api", cwd: "/old" });
+  const old = lastWorkers(s)[0]!;
+  s.crew.onMessage(peer(old.id), incoming("before-ready", "Q: choose", { expectsReply: true }));
+  s.crew.ready();
+  await until(() => eventsOf(s, "message").length === 1, "replay");
+  assert.equal(eventsOf(s, "message")[0]!.replay, true);
+  s.crew.onMessage(peer(old.id), incoming("routine", "still waiting"));
+  s.crew.prune();
+  assert.ok(!readLines<{ id: string }>(join(s.dir, "feed.jsonl")).some(m => m.id === "before-ready"));
+  await s.crew.handle({ op: "park", id: "before-ready" });
+  assert.equal(readLines<any>(join(s.dir, "feed.jsonl")).find(m => m.id === "before-ready").inspection, true);
+  s.sendResults.push({ delivered: false, code: "E_REPLY_TARGET" });
+  await assert.rejects(s.crew.handle({ op: "send", to: "api", text: "answer", replyTo: "before-ready" }), /E_REPLY_TARGET/);
+  assert.deepEqual(s.sent, [{ to: old.id, text: "answer", replyTo: "before-ready" }]);
+  s.crew.onMessage(peer(old.id), incoming("another-routine", "still working"));
+  s.crew.prune();
+  assert.ok(!readLines<{ id: string }>(join(s.dir, "feed.jsonl")).some(m => m.id === "before-ready"));
+  await s.crew.handle({ op: "send", to: "api", text: "answer after rotation", replyTo: "before-ready" });
+  assert.deepEqual(s.sent.at(-1), { to: old.id, text: "answer after rotation", replyTo: "before-ready" });
+  await s.crew.handle({ op: "stop", name: "api" });
+  await s.crew.handle({ op: "spawn", name: "api", cwd: "/new" });
+  const current = lastWorkers(s)[0]!;
+  assert.notEqual(current.id, old.id);
+  s.crew.onMessage(peer(old.id), incoming("late", "Q: stale"));
+  assert.equal(lastWorkers(s)[0]!.state, "idle");
+  assert.equal(readLines<any>(join(s.dir, "feed.jsonl")).find(m => m.id === "late").inspection, true);
+  await assert.rejects(s.crew.handle({ op: "send", to: "api", text: "wrong run", replyTo: "before-ready" }), /current-run owner/);
+});
+
 test("a send finishing after respawn cannot overwrite the new worker run", async () => {
   let delivered!: () => void;
   const wait = new Promise<{ delivered: boolean; id: string }>(resolve => { delivered = () => resolve({ delivered: true, id: "old-send" }); });
   const s = setup({ deps: { client: { listSessions: async () => [], send: async () => wait, sendMessageReceipt: () => {} } } });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/old", task: "old task" });
-  const sending = s.crew.handle({ op: "send", to: "api", text: "old message", task: "old replacement" });
+  s.crew.ready();
+  s.crew.onMessage(peer(apiId(s)), incoming("question", "Q: old question"));
+  const request = { op: "send", to: "api", text: "old message", replyTo: "question", task: "old replacement" };
+  const sending = s.crew.handle(request);
+  await assert.rejects(s.crew.handle(request), /already in flight/);
   await s.crew.handle({ op: "stop", name: "api" });
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/new", task: "new task" });
   const newRun = lastWorkers(s)[0]!.runId;

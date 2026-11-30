@@ -1,18 +1,18 @@
 import type { Register } from 'claude-code'
 
 import type { CrewRequest } from '../types'
-import { registerClaude, startClaude } from './claude'
+import { completeClaudeTurn, registerClaude, startClaude, startClaudeTurn } from './claude'
 import { registerBand } from './band'
-import { PLUGIN, call, connect, connected, openPane, readDelivery, superviseBridge, tickLoop, withProgress } from './crew'
+import { PLUGIN, call, completeTurn, connect, connected, openPane, readDelivery, startTurn, superviseBridge, tickLoop, withProgress } from './crew'
 import { registerPane } from './pane'
 
 const TOOLS = [
   {
     name: 'spawn',
     description:
-      'Start a Pi worker (pi-work) in a new agterm session after this one. It registers on pi-intercom with a fixed id, ' +
+      'Start a Pi worker (pi-work) in a new agterm session after this one. It registers on pi-intercom with an id unique to the worker run, ' +
       'learns that this session leads it, and reports back with intercom send. A question ("Q:"), a finished task ("DONE:") ' +
-      'and a worker gone quiet each start a new turn here; progress waits and comes with the next turn. A DONE carries head, ' +
+      'can start a new turn here; progress waits for the next prompt and quiet alerts remain in the pane. A DONE carries head, ' +
       'branch, tests, rc and logs, which the bridge checks against git. Give a first task to start it working at once. With a ' +
       'task, a cwd on the default branch is refused: give each worker its own worktree.',
     inputSchema: {
@@ -31,8 +31,7 @@ const TOOLS = [
   {
     name: 'send',
     description:
-      'Send a message to a worker (by worker name) or any intercom session: by full id, by its session name (any case), ' +
-      'or by a unique id prefix of 6+ characters. An ambiguous or unknown name fails and lists the live sessions. ' +
+      'Send to a crew worker by name or to another live intercom session by its exact full id. ' +
       'Fails when the broker could not deliver it. To answer a question, pass its message id as replyTo.',
     inputSchema: {
       type: 'object',
@@ -49,8 +48,9 @@ const TOOLS = [
     name: 'list',
     description:
       'List the crew (number, name, state, waitingOnLead, unread, time since the last message, live intercom status ' +
-      'with the time since it last turned busy or idle, context %, open question), delivery health, and live intercom sessions.',
-    inputSchema: { type: 'object', properties: {} },
+      'with the time since it last turned busy or idle, context %, open question), and delivery health. ' +
+      'Use related or all to discover live intercom sessions outside the crew.',
+    inputSchema: { type: 'object', properties: { scope: { type: 'string', enum: ['crew', 'related', 'all'], description: 'Discovery scope; defaults to crew.' } } },
   },
   {
     name: 'stop',
@@ -68,7 +68,7 @@ const OPS: { [K in ToolOp]: (input: Omit<ToolRequest<K>, 'op'>) => ToolRequest<K
     allowDefaultBranch: input.allowDefaultBranch,
   }),
   send: input => ({ op: 'send', to: input.to, text: input.text, replyTo: input.replyTo, task: input.task }),
-  list: () => ({ op: 'list' }),
+  list: input => ({ op: 'list', scope: input.scope }),
   stop: input => ({ op: 'stop', name: input.name }),
 }
 
@@ -105,11 +105,25 @@ export const register: Register = on => {
     return { result: JSON.stringify({ ...(answer.ok ? JSON.parse(answer.raw) : { ok: false, error: answer.error }), leadDelivery: { bridge, deferred, ackDelayed } }) }
   })
 
-  // The user's own prompt, typed here or sent over Remote Control, carries the progress that waited. Not a slash
-  // command, and not a prompt queued behind a running turn: the user may still take that one back, and its context with it.
   on('prompt.submit', ($, e, next) => {
-    const own = e.origin.kind === 'composer' || e.origin.kind === 'bridge'
-    return connected() && own && e.command === undefined && e.turnId === undefined ? withProgress($, e, next) : next(e)
+    if (!connected()) return next(e)
+    return e.origin.kind === 'composer' || e.origin.kind === 'bridge' ? withProgress($, e, next) : next(e)
+  })
+
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      if (connected()) await startTurn($, e.turnId, e.text)
+      return next(e)
+    }
+    const result = await next(e)
+    await startClaudeTurn($)
+    return result
+  })
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId !== undefined) return completeClaudeTurn($, e, next)
+    const result = await next(e)
+    if (connected()) completeTurn(e.turnId)
+    return result
   })
 
   on('command.run', { command: 'crew' }, async $ => {

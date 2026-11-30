@@ -18,8 +18,8 @@ flowchart LR
     class Workers ext
 ```
 
-Questions, completed reports, and quiet-worker alerts start a lead turn.
-Routine progress waits for your next prompt or the next turn about that worker.
+Explicit questions and DONE reports from current owned worker runs are eligible to wake the lead.
+Routine progress waits for your next prompt or an urgent turn about that worker. Quiet alerts and outside-crew messages remain available for inspection without starting a turn.
 Pi messages travel through the local [pi-intercom](https://github.com/nicobailon/pi-intercom) broker.
 Native Claude workers are observed through Claude's mod API, independently of that broker. Their recent messages and turn reports appear alongside Pi workers; conversation snapshots are available when the host permits them. See [native Claude workers](docs/guide.md#native-claude-workers) for limits.
 

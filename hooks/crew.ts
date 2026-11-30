@@ -12,7 +12,9 @@ const TITLE = 'crew'
 // The transcript keeps every message; the pane needs only each worker's latest few.
 const FEED_LIMIT = 200
 const SEEN_LIMIT = 500
-const DEGRADED_ATTEMPTS = 3
+const WAKE_ATTEMPTS = 3
+const WAKE_BATCH = 4
+const WAKE_AGE_MS = 15 * 60_000
 const SUBMIT_RETRY_MS = 15_000
 const BRIDGE_ATTEMPTS = 20
 const BACKOFF_BASE_MS = 1_000
@@ -26,20 +28,25 @@ const START: CrewView = { collapsed: [], expanded: [], following: true, newer: [
 const view = atom({ plugin: 'pi-crew', key: 'view' } as const, START, { shape: 'view-4' })
 const tick = atom({ plugin: 'pi-crew', key: 'tick' } as const, 0, { shape: 'tick-1' })
 const seen = atom({ plugin: 'pi-crew', key: 'seen' } as const, [] as string[], { shape: 'seen-1' })
-const held = atom({ plugin: 'pi-crew', key: 'held' } as const, [] as CrewInbound[], { shape: 'held-1' })
+const held = atom({ plugin: 'pi-crew', key: 'held' } as const, { owner: '', items: [] as CrewInbound[] }, { shape: 'held-2' })
 const delivery = atom({ plugin: 'pi-crew', key: 'delivery' } as const, { bridge: 'starting', deferred: 0, ackDelayed: 0 } as CrewDelivery, { shape: 'delivery-1' })
 
 // Module state; a reload re-runs register and session.start, which set it again.
 let bridgeKey = ''
 let bridgeBin = ''
 let attempt = 0
-// Preserve order within each worker run without blocking other workers during retry backoff.
-const submitting = new Map<string, Promise<void>>()
-const inFlight = new Set<string>()
-let hostSubmission: Promise<unknown> = Promise.resolve()
+let activity = 0
+let mainTurn: { owner: string; id: string } | undefined
+let humanPrompts = 0
+let pumping = false
+let wakeAgain = false
+let wakeSequence = 0
+let scheduleWake: () => void
+let armed: { owner: string; marker: string; ids: Set<string> } | undefined
+const wakeAttempts = new Map<string, { attempts: number; after: number }>()
 let progressUpdate: Promise<unknown> = Promise.resolve()
 const claimedProgress = new Set<string>()
-const acks = new Set<string>()
+const settlements = new Map<string, 'ack' | 'park'>()
 let acking = false
 
 /** True once session.start has claimed this session as a lead. */
@@ -66,6 +73,7 @@ async function resolveKey($: Engine): Promise<string> {
 export async function connect($: Engine) {
   bridgeKey = await resolveKey($)
   bridgeBin = `${$.plugin.root}/bin/crew-bridge`
+  scheduleWake = () => kick($)
   await update($, delivery, () => ({ bridge: 'starting', deferred: 0, ackDelayed: 0 }))
 }
 
@@ -73,16 +81,16 @@ async function flushAcks($: Engine) {
   if (acking) return
   acking = true
   try {
-    while (acks.size) {
+    while (settlements.size) {
       let failed = 0
-      for (const id of acks) {
+      for (const [id, op] of settlements) {
         try {
-          const answer = await call($, { op: 'ack', id })
+          const answer = await call($, { op, id })
           if (!answer.ok) throw new Error(answer.error)
-          acks.delete(id)
+          if (settlements.get(id) === op) settlements.delete(id)
         } catch (error) {
           failed++
-          $.ui.log(`pi-crew: ack ${id}: ${String(error)}`, { to: 'debug' })
+          $.ui.log(`pi-crew: ${op} ${id}: ${String(error)}`, { to: 'debug' })
         }
       }
       await update($, delivery, d => ({ ...d, ackDelayed: failed }))
@@ -93,112 +101,191 @@ async function flushAcks($: Engine) {
   }
 }
 
-function queueAcks($: Engine, ids: Iterable<string>) {
-  for (const id of ids) acks.add(id)
+function settle($: Engine, op: 'ack' | 'park', ids: Iterable<string>) {
+  for (const id of ids) {
+    if (settlements.get(id) !== 'ack') settlements.set(id, op)
+    wakeAttempts.delete(id)
+  }
   void flushAcks($).catch(error => $.ui.log(`pi-crew: ack loop: ${String(error)}`, { to: 'debug' }))
 }
 
-// Hold, claim, and settle progress together so replay cannot expose a report while a prompt owns it.
+// Scope changes and receipts share one queue; a reload can replay the bridge inbox while either is pending.
 function changeProgress<T>(change: () => Promise<T>): Promise<T> {
   const next = progressUpdate.then(change)
   progressUpdate = next.catch(() => {})
   return next
 }
 
-/** Remember acceptance before ack so a replay doesn't submit the same report again. */
-async function taken($: Engine, events: CrewInbound[]) {
-  const ids = new Set(events.map(ev => ev.id))
+function currentWorker(ws: CrewWorker[], ev: CrewInbound) {
+  return ws.find(w => w.runScoped && w.runId && w.runId === ev.runId && w.id === ev.from.id && w.state !== 'gone')
+}
+
+async function refreshPending($: Engine) {
+  const ws = await read($, workers)
+  const owner = await $.session.id()
+  let stale: CrewInbound[] = []
+  const scoped = await update($, held, h => {
+    const keep = (ev: CrewInbound) => h.owner === owner && !!currentWorker(ws, ev)
+    stale = h.items.filter(ev => !keep(ev))
+    return h.owner !== owner || stale.length ? { owner, items: h.items.filter(keep) } : h
+  })
+  if (stale.length) settle($, 'park', stale.map(ev => ev.id))
+  return { ...scoped, ws }
+}
+
+async function taken($: Engine, owner: string, ids: Set<string>) {
   await changeProgress(async () => {
     await update($, seen, list => [
-      ...list.filter(id => acks.has(id) && !ids.has(id)),
-      ...list.filter(id => !acks.has(id) && !ids.has(id)).slice(-SEEN_LIMIT),
+      ...list.filter(id => settlements.get(id) === 'ack' && !ids.has(id)),
+      ...list.filter(id => settlements.get(id) !== 'ack' && !ids.has(id)).slice(-SEEN_LIMIT),
       ...ids,
     ])
-    for (const id of ids) claimedProgress.delete(id)
-    queueAcks($, ids)
+    await update($, held, h => h.owner === owner ? { ...h, items: h.items.filter(ev => !ids.has(ev.id)) } : h)
+    settle($, 'ack', ids)
   })
 }
 
-/** Takes what `pick` matches out of the waiting progress, so a turn and a prompt never both carry one report. */
-function claim($: Engine, pick: (ev: CrewInbound) => boolean): Promise<CrewInbound[]> {
-  return changeProgress(async () => {
-    let claimed: CrewInbound[] = []
-    await update($, held, list => {
-      claimed = list.filter(pick)
-      return list.filter(ev => !pick(ev))
-    })
-    for (const ev of claimed) claimedProgress.add(ev.id)
-    return claimed
+async function receive($: Engine, ev: CrewInbound) {
+  const arrivedIn = await $.session.id()
+  await changeProgress(async () => {
+    if ((await read($, seen)).includes(ev.id)) return settle($, 'ack', [ev.id])
+    const { owner, items, ws } = await refreshPending($)
+    if (items.some(m => m.id === ev.id)) return
+    if (arrivedIn !== owner || ev.replay || ev.kind === 'idle' || !currentWorker(ws, ev)) return settle($, 'park', [ev.id])
+    if (startsTurn(ev)) wakeAttempts.set(ev.id, { attempts: 0, after: 0 })
+    await update($, held, h => ({ owner, items: [...h.items, ev] }))
+  })
+  scheduleWake()
+}
+
+function kick($: Engine) {
+  if (pumping) { wakeAgain = true; return }
+  pumping = true
+  void pump($).catch(error => $.ui.log(`pi-crew: wake: ${String(error)}`, { to: 'debug' })).finally(() => {
+    pumping = false
+    if (wakeAgain) { wakeAgain = false; scheduleWake() }
   })
 }
 
-/** Puts claimed progress back to wait, ahead of what arrived since. */
-function restore($: Engine, events: CrewInbound[]) {
-  return changeProgress(async () => {
-    await update($, held, list => [...events, ...list])
-    for (const ev of events) claimedProgress.delete(ev.id)
-  })
+function retryLater($: Engine) {
+  void $.clock.sleep(SUBMIT_RETRY_MS).then(() => scheduleWake()).catch(() => {})
 }
 
-async function submitReport($: Engine, ev: CrewInbound) {
-  const name = ev.from.worker
-  const worker = name ? (await read($, workers)).find(w => w.name === name) : undefined
-  const earlier = name ? await claim($, m => m.from.id === ev.from.id && m.runId === ev.runId) : []
-  let drop: string | undefined = 'failed'
+async function refreshDeferred($: Engine) {
+  const deferred = Array.from(wakeAttempts.values()).filter(entry => entry.attempts > 0).length
+  await update($, delivery, d => ({ ...d, deferred }))
+}
+
+async function pump($: Engine) {
+  if (armed || humanPrompts || !wakeAttempts.size) return
+  const rev = activity
+  const { owner, items, ws } = await changeProgress(() => refreshPending($))
+  if (mainTurn?.owner === owner) return
+  const now = await $.clock.now()
+  const ids = new Set<string>()
+  const reports: string[] = []
+  const urgent: string[] = []
+  const blocked = new Set<string>()
+  for (let i = 0; i < items.length && urgent.length < WAKE_BATCH; i++) {
+    const ev = items[i]!
+    const state = wakeAttempts.get(ev.id)
+    if (!state) continue
+    if (ev.receivedAt !== undefined && now - ev.receivedAt >= WAKE_AGE_MS) { wakeAttempts.delete(ev.id); continue }
+    if (blocked.has(ev.from.id)) continue
+    if (state.after > now || claimedProgress.has(ev.id)) { blocked.add(ev.from.id); continue }
+    const earlier = items.slice(0, i).filter(m => m.kind === 'report' && m.from.id === ev.from.id && !ids.has(m.id) && !claimedProgress.has(m.id))
+    for (const m of earlier) ids.add(m.id)
+    ids.add(ev.id)
+    urgent.push(ev.id)
+    reports.push(turnText(currentWorker(ws, ev), ev, earlier))
+  }
+  if (!urgent.length) { await refreshDeferred($); return }
+  // The host skips this plugin's own prompt.submit hook. Fence the handoff at the call site.
+  const current = await changeProgress(() => refreshPending($))
+  if (current.owner !== owner || current.items.filter(ev => ids.has(ev.id)).length !== ids.size ||
+      await $.session.id() !== owner || activity !== rev || humanPrompts || mainTurn?.owner === owner) return
+  const request = { owner, ids, marker: `pi-crew delivery ${now}-${++wakeSequence}.` }
+  armed = request
+  let drop: string | undefined
   try {
-    drop = (await $.prompt.submit({ text: turnText(worker, ev, earlier) })).drop
+    drop = (await $.prompt.submit({ text: `${reports.join('\n\n')}\n\n${request.marker}` })).drop
   } catch (error) {
-    drop = `error: ${String(error)}`
+    $.ui.log(`pi-crew: wake outcome unknown: ${String(error)}`, { to: 'debug' })
   }
-  if (drop === undefined) await taken($, [...earlier, ev])
-  else await restore($, earlier)
-  return drop
-}
-
-async function deliver($: Engine, ev: CrewInbound) {
-  if (!startsTurn(ev)) {
-    await changeProgress(async () => {
-      if ((await read($, seen)).includes(ev.id)) queueAcks($, [ev.id])
-      else if (!claimedProgress.has(ev.id)) await update($, held, list => list.some(m => m.id === ev.id) ? list : [...list, ev])
-    })
-    return
-  }
-  if ((await read($, seen)).includes(ev.id)) {
-    queueAcks($, [ev.id])
-    return
-  }
-  let failures = 0
-  try {
-    for (;;) {
-      // Serialize only the host call, not the retry delay or acknowledgement.
-      const submission = hostSubmission.then(() => submitReport($, ev))
-      hostSubmission = submission.catch(() => {})
-      const drop = await submission
-      if (drop === undefined) return
-      $.ui.log(`pi-crew: report ${ev.id} not submitted (${drop}); retrying`, { to: 'debug' })
-      if (++failures === DEGRADED_ATTEMPTS) await update($, delivery, d => ({ ...d, deferred: d.deferred + 1 }))
-      await $.clock.sleep(SUBMIT_RETRY_MS)
+  if (armed !== request) { await refreshDeferred($); return }
+  if (drop !== undefined) {
+    armed = undefined
+    const after = await $.clock.now() + SUBMIT_RETRY_MS
+    let retry = false
+    for (const id of urgent) {
+      const previous = wakeAttempts.get(id)
+      if (!previous) continue
+      const attempts = previous.attempts + 1
+      if (attempts >= WAKE_ATTEMPTS) wakeAttempts.delete(id)
+      else { wakeAttempts.set(id, { attempts, after }); retry = true }
     }
-  } finally {
-    if (failures >= DEGRADED_ATTEMPTS) await update($, delivery, d => ({ ...d, deferred: d.deferred - 1 }))
+    if (retry) retryLater($)
+    scheduleWake()
+  } else {
+    for (const id of urgent) wakeAttempts.delete(id)
+    // Unknown or only queued: don't resubmit. Wait briefly for a turn receipt, then leave the batch pending.
+    void $.clock.sleep(SUBMIT_RETRY_MS).then(() => {
+      if (armed === request) { armed = undefined; scheduleWake() }
+    }).catch(() => {})
   }
+  await refreshDeferred($)
 }
 
-/** The user's own prompt carries the progress that waited, as context the model reads beside it. */
+export async function startTurn($: Engine, id: string, text: string) {
+  ++activity
+  const request = armed
+  const owner = await $.session.id()
+  mainTurn = { owner, id }
+  if (!request || armed !== request || request.owner !== owner) return
+  // The host frames plugin prompts; the receipt line survives that framing.
+  if (!text.split('\n').some(line => line.trim() === request.marker)) return
+  const scope = await changeProgress(() => refreshPending($))
+  if (scope.owner === owner && scope.items.filter(ev => request.ids.has(ev.id)).length === request.ids.size) await taken($, owner, request.ids)
+  if (armed === request) armed = undefined
+}
+
+export function completeTurn(id: string) {
+  ++activity
+  if (mainTurn?.id === id) mainTurn = undefined
+  scheduleWake()
+}
+
+/** Only a genuine, nonqueued prompt may take its conversation's waiting reports. */
 export async function withProgress(
   $: Engine, e: PromptSubmitInput, next: (e: PromptSubmitInput) => Promise<PromptSubmitResult>,
 ): Promise<PromptSubmitResult> {
-  const waiting = await claim($, () => true)
-  if (waiting.length === 0) return next(e)
-  let entered = false
+  ++activity
+  humanPrompts++
+  let waiting: CrewInbound[] = []
   try {
-    const ws = await read($, workers)
-    const reports = progressDigest(waiting, ev => turnText(ws.find(w => w.name === ev.from.worker), ev))
-    const result = await next({ ...e, context: [...(e.context ?? []), progressText(reports)] })
-    entered = result.drop === undefined
+    if (e.command !== undefined || e.turnId !== undefined || e.wait) return await next(e)
+    const scope = await changeProgress(async () => {
+      const state = await refreshPending($)
+      // A human prompt cannot take reports already offered to the host.
+      const offered = armed?.owner === state.owner ? armed.ids : undefined
+      let urgent = 0
+      waiting = state.items.filter(ev => !offered?.has(ev.id) && !claimedProgress.has(ev.id) && (!startsTurn(ev) || urgent++ < WAKE_BATCH))
+      for (const ev of waiting) claimedProgress.add(ev.id)
+      return state
+    })
+    if (!waiting.length || await $.session.id() !== scope.owner) return await next(e)
+    const render = (ev: CrewInbound) => turnText(currentWorker(scope.ws, ev), ev)
+    const frame = progressText([...waiting.filter(startsTurn).map(render), ...progressDigest(waiting.filter(ev => !startsTurn(ev)), render)])
+    const result = await next({ ...e, context: [...(e.context ?? []), frame] })
+    if (result.drop === undefined && result.context?.includes(frame) && await $.session.id() === scope.owner) {
+      await taken($, scope.owner, new Set(waiting.map(ev => ev.id)))
+    }
     return result
   } finally {
-    await (entered ? taken($, waiting) : restore($, waiting))
+    for (const ev of waiting) claimedProgress.delete(ev.id)
+    humanPrompts--
+    await refreshDeferred($)
+    scheduleWake()
   }
 }
 
@@ -217,6 +304,8 @@ async function onEvent($: Engine, ev: BridgeEvent) {
       return
     case 'workers':
       await update($, workers, () => ev.workers)
+      await changeProgress(() => refreshPending($))
+      await refreshDeferred($)
       return
     case 'feed':
       await update($, feed, list => [...list.filter(m => m.id !== ev.msg.id), ev.msg].slice(-FEED_LIMIT))
@@ -227,23 +316,12 @@ async function onEvent($: Engine, ev: BridgeEvent) {
       await update($, feed, () => ev.feed.slice(-FEED_LIMIT))
       await update($, view, v => !v.following || !v.history ? v : { ...v, history: { ...v.history, messages: v.history.messages.map(m => ev.feed.find(f => f.id === m.id) ?? m) } })
       return
-    case 'roster':
-      return
     case 'error':
       $.ui.log(`pi-crew: ${ev.error}`, { to: 'debug' })
       return
-    case 'message': {
-      if (inFlight.has(ev.id)) return
-      inFlight.add(ev.id)
-      const key = `${ev.from.id}:${ev.runId ?? ''}`
-      const previous = submitting.get(key) ?? Promise.resolve()
-      const next = previous.then(() => deliver($, ev)).catch(error => $.ui.log(`pi-crew: deliver: ${String(error)}`, { to: 'debug' })).finally(() => {
-        inFlight.delete(ev.id)
-        if (submitting.get(key) === next) submitting.delete(key)
-      })
-      submitting.set(key, next)
+    case 'message':
+      await receive($, ev)
       return
-    }
     default:
       ev satisfies never
   }
@@ -330,7 +408,7 @@ export function showPane($: Engine) {
 /** Browsing is independent of manager delivery: no read marker or ack is sent here. */
 export async function openThread($: Engine, w: CrewWorker) {
   await closeClaude($)
-  await setView($, { sel: w.name, runId: w.runId, history: undefined, loading: false, arriving: [], error: undefined, expanded: [], following: true, newer: [] })
+  await setView($, { inspecting: undefined, sel: w.name, runId: w.runId, history: undefined, loading: false, arriving: [], error: undefined, expanded: [], following: true, newer: [] })
   await loadHistory($)
 }
 

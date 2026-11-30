@@ -1,5 +1,27 @@
 # Changelog
 
+## [0.9.0]
+
+### Summary
+
+Scope discovery and delivery to the lead's crew, and bind replies and wake eligibility to the owned worker run.
+
+### Changes
+
+- Default `list` to current Pi workers and delivery health; opt into `related` or `all` to discover other live sessions. Related discovery uses checkout, clone, or canonical repository identity, including repositories of owned workers.
+- Require an exact live broker ID for non-crew recipients. Threaded replies require a retained message bound to the intended current worker run; failed or uncertain replies do not fall back to plain sends.
+- Wake only for explicit questions, broker asks, and DONE reports from current owned runs. Progress waits for the next human prompt or a related urgent turn; quiet alerts and outside-crew traffic remain inspectable without waking the lead.
+- Keep `/crew` read-only and the prompt band exception-only. Stale or replayed wake events do not start new ambient turns.
+- Pass the lead’s intercom scope to workers launched in agterm so they stay in the same broker scope.
+
+### Upgrade
+
+Reload the plugin or restart Claude Code after updating. Existing workers retain their names and addresses for unthreaded sends; respawn them for generation-safe wake and threaded replies. Previously retained messages without a provable run binding cannot authorize a reply.
+
+No new pi-intercom API is required. Broker integration tests passed with 0.19.0; the 0.18.1 runtime was not retested for this release.
+
+[Compare v0.8.0...v0.9.0](https://github.com/alexei-led/pi-crew/compare/v0.8.0...v0.9.0)
+
 ## [0.8.0]
 
 ### Summary

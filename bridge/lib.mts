@@ -48,7 +48,7 @@ export function historyLimit(env: Env = process.env): number {
   const limit = Number(raw);
   return Number.isInteger(limit) && limit >= 1 && limit <= 500 ? limit : DEFAULT_HISTORY_LIMIT;
 }
-/** A working worker idle this long with no message wakes the lead. `PI_CREW_IDLE_MIN=0` turns the alert off. */
+/** A worker idle this long on a task gets a quiet notice. `PI_CREW_IDLE_MIN=0` turns it off. */
 export const DEFAULT_IDLE_MIN = 10;
 export const idleMs = (env: Env = process.env) => {
   const raw = env.PI_CREW_IDLE_MIN?.trim();
@@ -56,7 +56,7 @@ export const idleMs = (env: Env = process.env) => {
   return Number.isFinite(min) && min > 0 ? min * 60_000 : 0;
 };
 
-const OPS = ["list", "send", "history", "spawn", "stop", "read", "focus", "ack"] as const;
+const OPS = ["list", "send", "history", "spawn", "stop", "read", "focus", "ack", "park"] as const;
 
 /** Checks a decoded control-socket request field by field, so a bad one fails here with a clear message. */
 export function parseRequest(raw: unknown): Request {
@@ -73,10 +73,14 @@ export function parseRequest(raw: unknown): Request {
   const optStr = (name: string) => field(name, "string", false) as string | undefined;
   const optBool = (name: string) => field(name, "boolean", false) as boolean | undefined;
   switch (op) {
-    case "list":
-      return { op };
+    case "list": {
+      const scope = optStr("scope");
+      if (scope !== undefined && scope !== "crew" && scope !== "related" && scope !== "all") throw new Error('list: invalid scope');
+      return { op, ...(scope !== undefined ? { scope } : {}) };
+    }
     case "send": {
       const replyTo = optStr("replyTo");
+      if (replyTo !== undefined && !replyTo.trim()) throw new Error('send: "replyTo" must not be empty');
       const task = optStr("task");
       return {
         op, to: str("to"), text: str("text"),
@@ -110,6 +114,7 @@ export function parseRequest(raw: unknown): Request {
     case "focus":
       return { op, name: str("name") };
     case "ack":
+    case "park":
       return { op, id: str("id") };
     default:
       return op satisfies never;
@@ -160,32 +165,13 @@ export function idleDue(w: Worker, live: Live | undefined, now: number, ms: numb
 export const quietSince = (w: Pick<Worker, "lastAt">, live: Live | undefined) =>
   Math.max(w.lastAt, live && !live.fresh ? live.since : 0);
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const ID_PREFIX_MIN = 6;
-
-/**
- * Who `to` names: a worker, an exact session id, a unique session name (any case), or a unique id prefix.
- * A full id nobody lists yet passes through, so the broker can queue for a stable id that is offline.
- */
+/** Crew aliases are local; other recipients require an exact live session ID. */
 export function resolveTarget(to: string, workers: Iterable<Worker>, sessions: SessionInfo[]): { id: string; worker?: Worker } {
-  const t = to.trim();
-  const list = [...workers];
-  // Whatever names a crew worker's session resolves to that worker, so the send updates its record.
-  const found = (id: string) => {
-    const worker = list.find(x => x.id === id);
-    return worker ? { id, worker } : { id };
-  };
-  const w = list.find(x => x.name === t);
-  if (w) return { id: w.id, worker: w };
-  if (sessions.some(s => s.id === t) || UUID.test(t)) return found(t);
-  const describe = (list: SessionInfo[]) => list.map(s => `${s.name ?? "?"} (${s.id})`).join(", ");
-  const byName = sessions.filter(s => s.name?.toLowerCase() === t.toLowerCase());
-  if (byName.length === 1) return found(byName[0]!.id);
-  if (byName.length > 1) throw new Error(`"${t}" names ${byName.length} sessions: ${describe(byName)}; pass the full id`);
-  const byPrefix = t.length >= ID_PREFIX_MIN ? sessions.filter(s => s.id.startsWith(t)) : [];
-  if (byPrefix.length === 1) return found(byPrefix[0]!.id);
-  if (byPrefix.length > 1) throw new Error(`"${t}" is a prefix of ${byPrefix.length} ids: ${describe(byPrefix)}`);
-  throw new Error(`no worker or session named "${t}"; live: ${describe(sessions) || "none"}`);
+  const worker = [...workers].find(w => w.name === to || w.id === to);
+  if (worker?.state === "gone") throw new Error(`no live worker or session with exact id "${to}"`);
+  if (worker) return { id: worker.id, worker };
+  if (sessions.some(s => s.id === to)) return { id: to };
+  throw new Error(`no live worker or session with exact id "${to}"`);
 }
 
 /** The fields a DONE report must carry so the lead can check it mechanically. */
@@ -258,14 +244,13 @@ const clip = (text: string, max = PREVIEW_LIMIT) => (text.length > max ? `${text
 
 /**
  * Workers start a message with "Q:" (a question for the lead) or "DONE:" (task finished).
- * An intercom ask, or a last line ending in "?", is a question too. The marker is stripped.
+ * An intercom ask is also a question. The marker is stripped.
  */
 export function classify(text: string, expectsReply = false): { kind: "ask" | "done" | "report"; text: string } {
   const t = text.trim();
   const m = /^(q|question|done)\s*:\s*/i.exec(t);
   if (m) return { kind: m[1]!.toLowerCase() === "done" ? "done" : "ask", text: t.slice(m[0].length) };
-  const lastLine = t.split("\n").filter(l => l.trim()).at(-1) ?? "";
-  return { kind: expectsReply || /\?\s*$/.test(lastLine) ? "ask" : "report", text: t };
+  return { kind: expectsReply ? "ask" : "report", text: t };
 }
 
 /**
@@ -277,20 +262,23 @@ export function applyIn(w: Worker, msg: Msg): Worker {
   const preview = { id: msg.id, at: msg.at, text: clip(msg.text) };
   const next: Worker = { ...w, last: preview, lastAt: msg.at, unread: w.unread + 1 };
   if (w.state === "gone") return next;
-  if (msg.kind === "ask") return { ...next, state: "ask", ask: { ...preview, text: clip(msg.text, ASK_LIMIT) } };
+  if (msg.kind === "ask") {
+    const protocol = msg.expectsReply === undefined ? {} : { expectsReply: msg.expectsReply };
+    return { ...next, state: "ask", ask: { ...preview, text: clip(msg.text, ASK_LIMIT), ...protocol } };
+  }
   if (next.ask || msg.kind !== "done") return next;
   return { ...next, state: "idle" };
 }
 
-/** A message from the lead: it answers any open question and puts the worker back to work. */
-export function applyOut(w: Worker, msg: Msg): Worker {
+/** Only an answer to the current question or an explicit task changes work state. */
+export function applyOut(w: Worker, msg: Msg, task = false): Worker {
+  const answered = !!w.ask && msg.replyTo === w.ask.id;
   return {
     ...w,
-    ask: undefined,
-    unread: 0,
+    ...(answered ? { ask: undefined } : {}),
     lastAt: msg.at,
     last: { id: msg.id, at: msg.at, text: clip(`you: ${msg.text}`) },
-    state: w.state === "gone" ? "gone" : "work",
+    state: w.state === "gone" ? "gone" : answered || (task && !w.ask) ? "work" : w.state,
   };
 }
 
@@ -381,6 +369,8 @@ export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model
     "set -eu",
     `export PATH=${shellQuote(env.PATH ?? "/usr/bin:/bin")}`,
     `export PI_INTERCOM_STABLE_ID=${shellQuote(worker.id)}`,
+    // agterm launches in its own environment, not the lead bridge's.
+    `export PI_INTERCOM_SCOPE_ID=${shellQuote(env.PI_INTERCOM_SCOPE_ID ?? "")}`,
     "export CREW_NET_ROLE=worker",
     `cd ${shellQuote(worker.cwd)}`,
     `exec ${shellQuote(env.PI_CREW_PI_COMMAND ?? "pi-work")} --model ${shellQuote(worker.model)} --name ${shellQuote(worker.name)} ${shellQuote(`@${briefPath}`)}`,

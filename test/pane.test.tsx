@@ -13,10 +13,11 @@ const message = (i: number, more: Record<string, unknown> = {}) => ({ id: 'm' + 
 const history = { name: 'api', runId: 'api-run', messages: [message(1, { kind: 'out', sender: 'lead', text: 'Use the shared component' }), message(2)], hasOlder: true }
 const view = (more: Record<string, unknown> = {}) => ({ collapsed: [], expanded: [], following: true, newer: [], request: 0, ...more })
 
-function world(on: On, options: { selected?: boolean; view?: Record<string, unknown>; workers?: object[]; delivery?: object } = {}) {
+function world(on: On, options: { selected?: boolean; view?: Record<string, unknown>; workers?: object[]; delivery?: object; feed?: object[] } = {}) {
   const ws = options.workers ?? workers
   const values: Record<string, { shape: string; value: unknown }> = {
     workers: { shape: 'workers-1', value: ws },
+    feed: { shape: 'feed-1', value: options.feed ?? [] },
     delivery: { shape: 'delivery-1', value: options.delivery ?? { bridge: 'connected', deferred: 0, ackDelayed: 0, inbox: { awaitingAck: 2 } } },
     view: { shape: 'view-4', value: view({ ...(options.selected ? { sel: 'api', runId: 'api-run', history } : {}), ...options.view }) },
   }
@@ -61,6 +62,29 @@ test('observer overview shows assignments, waiting on lead, and no management co
   expect(await ui.find({ type: 'Input' })).toBeFalsy()
   for (const key of ['tab-inbox', 'tab-crew', 'f-ask', 'stop', 'yes', 'no', 'confirm']) expect(await ui.find({ key })).toBeFalsy()
   expect(await ui.find({ key: 'w-api' })).toBeTruthy()
+  await ui.unmount()
+})
+
+test('inspection shows passive records by exact sender without sending or acknowledging', async ($, on) => {
+  const w = world(on, { feed: [
+    message(1, { worker: undefined, peer: 'other repo', senderId: 'exact-peer-id', text: 'Outside report' }),
+    message(2, { kind: 'idle', text: 'No worker report yet' }),
+    message(3, { inspection: true, runId: 'previous', text: 'Late result' }),
+    message(4, { text: 'Ordinary progress' }),
+  ] })
+  let ui = await $.ui.mount(PANE)
+  expect((await ui.find({ key: 'inspection' }))?.text).toMatch(/Inspection history · 3/)
+  expect((await ui.find({ type: 'Box' }))?.text).not.toMatch(/Outside report/)
+  await ui.press({ key: 'inspection' })
+  await ui.unmount()
+  ui = await $.ui.mount(PANE)
+  const text = (await ui.find({ type: 'Box' }))?.text ?? ''
+  expect(text).toMatch(/exact-peer-id · message m1/)
+  expect(text).toMatch(/Outside report/)
+  expect(text).toMatch(/quiet notice/)
+  expect(text).toMatch(/earlier or unverified run/)
+  expect(text).not.toMatch(/Ordinary progress/)
+  expect(w.calls).toEqual([])
   await ui.unmount()
 })
 

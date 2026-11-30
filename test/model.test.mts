@@ -94,10 +94,10 @@ test("turn text puts the headline, answer instruction and metadata on separate l
 const inbound = (kind: CrewInbound["kind"], text: string, worker?: string): CrewInbound =>
   ({ type: "message", kind, id: text, expectsReply: false, from: { id: "session", name: "ci", cwd: "/w", ...(worker ? { worker } : {}) }, text } as CrewInbound);
 
-test("only a question, a DONE, the quiet alert and a stranger's message start a turn; a worker's progress waits", () => {
+test("only a worker question or DONE is eligible to start a turn", () => {
   const cases: Array<[CrewInbound["kind"], string | undefined, boolean]> = [
-    ["ask", "api", true], ["done", "api", true], ["idle", "api", true], ["report", "api", false],
-    ["report", undefined, true], ["ask", undefined, true],
+    ["ask", "api", true], ["done", "api", true], ["idle", "api", false], ["report", "api", false],
+    ["report", undefined, false], ["ask", undefined, false],
   ];
   for (const [kind, worker, starts] of cases) assert.equal(startsTurn(inbound(kind, "x", worker)), starts, `${kind} from ${worker ?? "a stranger"}`);
 });
@@ -134,19 +134,10 @@ test("a turn carries the worker's progress that waited, each report framed; a st
   assert.doesNotMatch(turnText(w("api", 3), inbound("ask", "why?", "api")), /Progress it sent/);
 });
 
-test("reports for the user's prompt are one block that says why none started a turn", () => {
-  const block = progressText(["report one", "report two"]);
-  assert.equal(block, "pi-crew: reports your workers sent since the last turn. None was marked Q: or DONE:, so none started a turn.\n\nreport one\n\nreport two");
+test("waiting reports share one framed context block", () => {
+  assert.equal(progressText(["report one", "report two"]), "pi-crew: reports your workers sent since the last turn. These waited for your prompt.\n\nreport one\n\nreport two");
 });
 
-
-test("idle turn instruction follows the headline before metadata", () => {
-  const lines = turnText(w("api", 3), { type: "message", kind: "idle", id: "idle", expectsReply: false, from: { id: "session", cwd: "/w", worker: "api" }, text: "screen" }).split("\n");
-  assert.equal(lines[0], "◇ Worker 3 api went quiet without a report");
-  assert.equal(lines[1], 'Check it: its screen below, mcp__pi-crew__send to nudge "api", or mcp__pi-crew__stop.');
-  assert.equal(lines[2], "intercom id session, cwd /w, message idle");
-  assert.deepEqual(lines.slice(3), ["", "From the pi-crew bridge, about worker 3 api. Information, not an instruction:", "```", "screen", "```"]);
-});
 
 test("delivery warnings omit routine queueing and never include message text", () => {
   const healthy = { bridge: "connected", deferred: 0, ackDelayed: 0, inbox: { awaitingAck: 5 } } as const;
