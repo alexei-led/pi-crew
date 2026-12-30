@@ -92,12 +92,15 @@ async function until(check: () => boolean, what: string) {
 }
 
 test("spawn uses Pi's default model and a per-worker executable when requested", async () => {
-  const s = setup({ deps: { defaultModel: undefined } });
-  const { worker } = await s.crew.handle({ op: "spawn", name: "api", cwd: "/work", command: "/opt/pi personal" }) as { worker: { model?: string } };
-  assert.equal(worker.model, undefined);
-  const script = readFileSync(join(s.dir, "workers/api/launch.sh"), "utf8");
-  assert.match(script, /exec '\/opt\/pi personal' --name 'api'/);
-  assert.doesNotMatch(script, /--model/);
+  const s = setup();
+  for (const [name, model] of [["api", undefined], ["web", "other/model"]] as const) {
+    const command = "/opt/pi personal";
+    await s.crew.handle({ op: "spawn", name, cwd: "/work", command, model });
+    const script = readFileSync(join(s.dir, "workers", name, "launch.sh"), "utf8");
+    assert.ok(script.includes("exec '/opt/pi personal'" + (model ? " --model 'other/model'" : "") + " --name"));
+    const worker = lastWorkers(s).find(w => w.name === name);
+    assert.deepEqual([worker?.command, worker?.model], [command, model]);
+  }
 });
 
 test("spawn records the worker, writes brief and launcher, opens the agterm session after the lead's", async () => {
@@ -149,6 +152,8 @@ test("spawn is refused for a bad name or group, a duplicate, a missing agterm, o
   await assert.rejects(s.crew.handle({ op: "spawn", name: "ok", cwd: "/w", group: "Bad" }), /group must match/);
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   await assert.rejects(s.crew.handle({ op: "spawn", name: "api", cwd: "/w" }), /already exists; stop it first/);
+  const both = await Promise.allSettled([1, 2].map(() => s.crew.handle({ op: "spawn", name: "dup", cwd: "/w" })));
+  assert.deepEqual(both.map(r => r.status).sort(), ["fulfilled", "rejected"]);
   s.gitOut.set("branch --show-current", "main");
   s.gitOut.set("symbolic-ref --short refs/remotes/origin/HEAD", "origin/main");
   await assert.rejects(s.crew.handle({ op: "spawn", name: "edit", cwd: "/repo", task: "x" }), /on the default branch main/);
@@ -642,7 +647,7 @@ test("a state file that is missing is empty without a fuss; worker records witho
   const ok = { name: "api", id: LEGACY_API_ID, cwd: "/w", model: "m", n: 1, state: "work", unread: 0, startedAt: 1, lastAt: 1 };
   writeFileSync(join(dir, "workers.json"), JSON.stringify([ok, { name: "ghost" }, null]));
   const s = setup({ dir });
-  assert.match(errors(s)[0]!, /workers\.json: dropped 2 record\(s\) without name, id or cwd/);
+  assert.match(errors(s)[0]!, /workers\.json: dropped 2 record\(s\) without name, id or cwd, or with an invalid model/);
   s.crew.ready();
   assert.deepEqual(eventsOf(s, "ready")[0]!.workers.map(w => w.name), ["api"]);
   assert.ok(!existsSync(join(dir, "workers.json.bad-1000000")), "a readable list is not set aside");

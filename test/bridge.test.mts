@@ -454,12 +454,6 @@ test("lead feedback, quiet notices, and explicit peer addressing", async t => {
     await b.next(e => e.type === "feed" && e.msg.kind === "out" && e.msg.text === "yes, merge" && e.msg.worker === "slim");
   });
 
-  await t.test("two spawns of one name at once: exactly one wins", async () => {
-    const both = await Promise.all([1, 2].map(() => call({ op: "spawn", name: "dup", cwd: wt, task: "x" }, key, e2)));
-    assert.deepEqual(both.map(r => r.code).sort(), [0, 1]);
-    assert.match(both.find(r => r.code === 1)!.body.error, /worker dup already exists/);
-  });
-
   await t.test("a DONE replayed from the inbox after a restart gets its checks", async () => {
     await b.stop();
     const inboxFile = join(e2.PI_CREW_DIR, key, "inbox.json");

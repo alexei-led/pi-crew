@@ -20,8 +20,8 @@ const TOOLS = [
       properties: {
         name: { type: 'string', description: 'Worker name: lowercase letters, digits, dashes; starts with a letter.' },
         cwd: { type: 'string', description: 'Absolute working directory for the worker.' },
-        model: { type: 'string', description: 'Optional Pi model id; defaults to the configured Pi model.' },
-        command: { type: 'string', description: 'Optional Pi executable or wrapper for this worker; one path or name, no arguments.' },
+        model: { type: 'string', description: 'Explicit model wins. Otherwise PI_CREW_DEFAULT_MODEL applies only without command; then Pi chooses.' },
+        command: { type: 'string', description: 'Trusted Pi wrapper: name on PATH or absolute path, no ~ or arguments. Keep PI_CODING_AGENT_DIR and PI_INTERCOM_SCOPE_ID unchanged.' },
         task: { type: 'string', description: 'First task. Omit to start the worker idle.' },
         group: { type: 'string', description: 'Optional group shown in the crew pane, e.g. "backend". Lowercase, dashes.' },
         allowDefaultBranch: { type: 'boolean', description: 'Allow a task in a checkout on the default branch. Default false.' },

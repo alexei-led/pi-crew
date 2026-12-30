@@ -101,7 +101,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
   const feedFile = join(dir, "feed.jsonl");
   const records = load<unknown[]>("workers.json", [], raw => (Array.isArray(raw) ? raw : undefined));
   const workers = new Map<string, Worker>(upgrade(records, now()).map(w => [w.name, w]));
-  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id or cwd` });
+  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id or cwd, or with an invalid model` });
   // Reports the lead has not yet taken in. Kept on disk so a bridge restart or mod reload replays them.
   const inbox = new Map<string, Inbound>(
     load<Inbound[]>("inbox.json", [], raw => (Array.isArray(raw) && raw.every(isInbound) ? raw : undefined)).map(m => [m.id, m]),
@@ -313,6 +313,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
     const row = (w: Worker) => {
       const l = liveSessions.get(w.id);
       return {
+        command: w.command, model: w.model,
         n: w.n, name: w.name, state: w.state, waitingOnLead: w.state === "ask", unread: w.unread,
         lastMessage: `${ago(w.lastAt, at)} ago`,
         live: l ? `${l.status ?? "status unknown"}${l.fresh ? "" : ` ${ago(l.since, at)}`}` : w.state === "gone" ? "stopped" : "not on intercom",
@@ -453,7 +454,8 @@ export function createCrew(dir: string, deps: CrewDeps) {
     runId: randomUUID(),
     runScoped: true,
     cwd: req.cwd,
-    ...((req.model || deps.defaultModel) ? { model: req.model || deps.defaultModel } : {}),
+    command: req.command || process.env.PI_CREW_PI_COMMAND || "pi",
+    model: req.model || (req.command ? undefined : deps.defaultModel?.trim() || undefined),
     ...(req.allowDefaultBranch ? { allowDefaultBranch: true } : {}),
     n: nextNumber(workers.values()),
     ...(req.group ? { group: req.group } : {}),
@@ -467,13 +469,13 @@ export function createCrew(dir: string, deps: CrewDeps) {
   });
 
   /** Writes the brief and the launcher the agterm session runs; returns the launcher's path. */
-  const writeLaunchFiles = (worker: Worker, task?: string, command?: string) => {
+  const writeLaunchFiles = (worker: Worker, task?: string) => {
     const wdir = join(dir, "workers", worker.name);
     mkdirSync(wdir, { recursive: true, mode: 0o700 });
     const briefPath = join(wdir, "brief.md");
     writeFileSync(briefPath, workerBrief(lead, worker, task), { mode: 0o600 });
     const launch = join(wdir, "launch.sh");
-    writeFileSync(launch, launchScript(worker, briefPath, process.env, command));
+    writeFileSync(launch, launchScript(worker, briefPath));
     chmodSync(launch, 0o700);
     return launch;
   };
@@ -505,7 +507,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
       await refuseDefaultBranch(req);
       const at = now();
       const worker = newWorker(req, at);
-      const launch = writeLaunchFiles(worker, req.task, req.command);
+      const launch = writeLaunchFiles(worker, req.task);
       // Recorded before agterm runs, so its id resolves for sends even while the session starts.
       workers.set(worker.name, worker);
       saveWorkers();

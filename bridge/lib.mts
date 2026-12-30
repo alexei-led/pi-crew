@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 import type { CrewMsg, CrewRequest as Request, CrewWorker } from "../types/index.d.ts";
 
@@ -102,7 +102,10 @@ export function parseRequest(raw: unknown): Request {
     }
     case "spawn": {
       const [model, command, task, group, allowDefaultBranch] = [optStr("model"), optStr("command"), optStr("task"), optStr("group"), optBool("allowDefaultBranch")];
-      if (command !== undefined && !command.trim()) throw new Error('spawn: "command" must not be empty');
+      if (command !== undefined && (!command.trim() || command.startsWith("~") || command.includes("\0") || (command.includes("/") && !isAbsolute(command)))) {
+        throw new Error('spawn: "command" must be a name on PATH or an absolute path');
+      }
+      if (model !== undefined && !model.trim()) throw new Error('spawn: "model" must not be empty');
       return {
         op, name: str("name"), cwd: str("cwd"),
         ...(model !== undefined ? { model } : {}), ...(command !== undefined ? { command } : {}), ...(task !== undefined ? { task } : {}), ...(group !== undefined ? { group } : {}),
@@ -290,7 +293,7 @@ const hasIdentity = (w: unknown): w is Identified =>
 
 /**
  * Records written by 0.1 lack the 0.2 fields: number them in file order and assume they still run. A record without
- * name, id or cwd cannot be a worker and is dropped.
+ * name, id or cwd, or with an invalid model, is dropped.
  */
 export function upgrade(list: unknown[], now = Date.now()): Worker[] {
   const valid = list.filter(hasIdentity);
@@ -363,7 +366,7 @@ export function shellQuote(value: string): string {
  * The launcher a new agterm session runs: fixed intercom id and name, with an optional model. `CREW_NET_ROLE=worker` tells
  * crew-net, when it is installed, that this session's lead speaks for it: no team items come here and it cannot post.
  */
-export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model">, briefPath: string, env: Env = process.env, command?: string): string {
+export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model" | "command">, briefPath: string, env: Env = process.env): string {
   return [
     "#!/bin/sh",
     "set -eu",
@@ -374,7 +377,7 @@ export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model
     env.PI_CODING_AGENT_DIR?.trim() ? `export PI_CODING_AGENT_DIR=${shellQuote(resolve(env.PI_CODING_AGENT_DIR.trim()))}` : "unset PI_CODING_AGENT_DIR",
     "export CREW_NET_ROLE=worker",
     `cd ${shellQuote(worker.cwd)}`,
-    `exec ${shellQuote(command || env.PI_CREW_PI_COMMAND || "pi")}${worker.model ? ` --model ${shellQuote(worker.model)}` : ""} --name ${shellQuote(worker.name)} ${shellQuote(`@${briefPath}`)}`,
+    `exec ${shellQuote(worker.command || env.PI_CREW_PI_COMMAND || "pi")}${worker.model ? ` --model ${shellQuote(worker.model)}` : ""} --name ${shellQuote(worker.name)} ${shellQuote(`@${briefPath}`)}`,
     "",
   ].join("\n");
 }

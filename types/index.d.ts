@@ -8,6 +8,7 @@ export type CrewWorker = {
   name: string
   id: string
   cwd: string
+  command?: string
   model?: string
   allowDefaultBranch?: boolean
   agtermSession?: string

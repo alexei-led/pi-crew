@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -75,6 +75,10 @@ test("launcher carries the lead broker directory and omits an unspecified model"
   const script = launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", { PI_CODING_AGENT_DIR: "/tmp/agent space" });
   assert.match(script, /export PI_CODING_AGENT_DIR='\/tmp\/agent space'/);
   assert.match(script, /exec 'pi' --name 'api'/);
+  const custom = launchScript({ name: "api", id: "id", cwd: "/tmp", command: "other" }, "/brief",
+    { PI_CREW_PI_COMMAND: "lead", PI_CODING_AGENT_DIR: "rel/agent" });
+  assert.ok(custom.includes("export PI_CODING_AGENT_DIR='" + resolve("rel/agent") + "'"));
+  assert.match(custom, /exec 'other' --name/);
   assert.doesNotMatch(script, /--model/);
   assert.match(launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", {}), /unset PI_CODING_AGENT_DIR/);
 });
@@ -214,6 +218,8 @@ test("parseRequest accepts each op and rejects wrong types with the field name",
   ];
   for (const [input, parsed] of good) assert.deepEqual(parseRequest(input), parsed);
   const bad: Array<[unknown, RegExp]> = [
+    [{ op: "spawn", command: "./wrapper" }, /command/],
+    [{ op: "spawn", command: "~/bin/pi" }, /command/],
     [null, /must be a JSON object/],
     [[], /must be a JSON object/],
     [{}, /unknown op undefined/],

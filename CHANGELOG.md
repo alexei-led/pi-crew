@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+Workers now use `pi` and its own model by default. A per-worker `command` selects a trusted wrapper and skips the lead's default model. Pass `model` to override the wrapper.
+
+**Upgrade:** To keep the previous defaults, set `PI_CREW_PI_COMMAND=pi-work` and `PI_CREW_DEFAULT_MODEL=router/openai-work` before starting Claude Code.
+
 ## [0.9.0]
 
 ### Summary
