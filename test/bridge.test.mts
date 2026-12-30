@@ -153,13 +153,10 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
     assert.deepEqual(body.worker.task, { text: "say hi", at: body.worker.startedAt });
     assert.deepEqual([body.worker.n, body.worker.group, body.worker.state], [1, "backend", "work"]);
     await bridge!.next((e) => e.type === "feed" && e.msg.kind === "out" && e.msg.text === "say hi");
-    assert.equal((await call({ op: "spawn", name: "web", cwd: tmp, group: "Bad Group" })).code, 1);
     const wdir = join(env.PI_CREW_DIR, KEY, "workers/api");
     assert.match(readFileSync(join(wdir, "brief.md"), "utf8"), new RegExp(leadId));
     assert.ok(existsSync(join(wdir, "launch.sh")));
     assert.match(readFileSync(agtermLog, "utf8"), /session new --after lead-agterm --no-select/);
-    assert.equal((await call({ op: "spawn", name: "api", cwd: tmp })).code, 1);
-    assert.equal((await call({ op: "spawn", name: "Bad Name", cwd: tmp })).code, 1);
   });
 
   const worker = await workerClient();

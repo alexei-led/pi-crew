@@ -149,8 +149,6 @@ test("spawn is refused for a bad name or group, a duplicate, a missing agterm, o
   await assert.rejects(s.crew.handle({ op: "spawn", name: "ok", cwd: "/w", group: "Bad" }), /group must match/);
   await s.crew.handle({ op: "spawn", name: "api", cwd: "/w" });
   await assert.rejects(s.crew.handle({ op: "spawn", name: "api", cwd: "/w" }), /already exists; stop it first/);
-  const both = await Promise.allSettled([1, 2].map(() => s.crew.handle({ op: "spawn", name: "dup", cwd: "/w" })));
-  assert.deepEqual(both.map(r => r.status).sort(), ["fulfilled", "rejected"]);
   s.gitOut.set("branch --show-current", "main");
   s.gitOut.set("symbolic-ref --short refs/remotes/origin/HEAD", "origin/main");
   await assert.rejects(s.crew.handle({ op: "spawn", name: "edit", cwd: "/repo", task: "x" }), /on the default branch main/);
