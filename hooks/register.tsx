@@ -10,7 +10,7 @@ const TOOLS = [
   {
     name: 'spawn',
     description:
-      'Start a Pi worker (pi-work) in a new agterm session after this one. It registers on pi-intercom with an id unique to the worker run, ' +
+      'Start a Pi worker in a new agterm session after this one. It registers on pi-intercom with an id unique to the worker run, ' +
       'learns that this session leads it, and reports back with intercom send. A question ("Q:"), a finished task ("DONE:") ' +
       'can start a new turn here; progress waits for the next prompt and quiet alerts remain in the pane. A DONE carries head, ' +
       'branch, tests, rc and logs, which the bridge checks against git. Give a first task to start it working at once. With a ' +
@@ -20,7 +20,8 @@ const TOOLS = [
       properties: {
         name: { type: 'string', description: 'Worker name: lowercase letters, digits, dashes; starts with a letter.' },
         cwd: { type: 'string', description: 'Absolute working directory for the worker.' },
-        model: { type: 'string', description: 'Pi model/router profile. Default router/openai-work.' },
+        model: { type: 'string', description: 'Explicit model wins. Otherwise PI_CREW_DEFAULT_MODEL applies only without command; then Pi chooses.' },
+        command: { type: 'string', description: 'Trusted Pi wrapper: name on PATH or absolute path, no ~ or arguments. Keep PI_CODING_AGENT_DIR and PI_INTERCOM_SCOPE_ID unchanged.' },
         task: { type: 'string', description: 'First task. Omit to start the worker idle.' },
         group: { type: 'string', description: 'Optional group shown in the crew pane, e.g. "backend". Lowercase, dashes.' },
         allowDefaultBranch: { type: 'boolean', description: 'Allow a task in a checkout on the default branch. Default false.' },
@@ -64,7 +65,7 @@ type ToolRequest<K extends ToolOp> = Extract<CrewRequest, { op: K }>
 // The engine checks a tool call against its inputSchema, so each builder sees the fields of its own request.
 const OPS: { [K in ToolOp]: (input: Omit<ToolRequest<K>, 'op'>) => ToolRequest<K> } = {
   spawn: input => ({
-    op: 'spawn', name: input.name, cwd: input.cwd, model: input.model, task: input.task, group: input.group,
+    op: 'spawn', name: input.name, cwd: input.cwd, model: input.model, command: input.command, task: input.task, group: input.group,
     allowDefaultBranch: input.allowDefaultBranch,
   }),
   send: input => ({ op: 'send', to: input.to, text: input.text, replyTo: input.replyTo, task: input.task }),

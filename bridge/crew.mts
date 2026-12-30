@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import {
-  DEFAULT_MODEL, FEED_LINES, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
+  FEED_LINES, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
   isNoSuchSession, isRecord, launchScript, nextNumber, parseDone, parseRequest, parseSessionId, prune, quietSince, readJson, readLines, resolveTarget,
   setAside, stableId, trackLive, upgrade, verifyDone, workerBrief, writeJson, writeLines, type Git, type Live, type Msg, type SessionInfo, type Worker,
 } from "./lib.mts";
@@ -101,7 +101,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
   const feedFile = join(dir, "feed.jsonl");
   const records = load<unknown[]>("workers.json", [], raw => (Array.isArray(raw) ? raw : undefined));
   const workers = new Map<string, Worker>(upgrade(records, now()).map(w => [w.name, w]));
-  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id, cwd or model` });
+  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id or cwd, or with an invalid model` });
   // Reports the lead has not yet taken in. Kept on disk so a bridge restart or mod reload replays them.
   const inbox = new Map<string, Inbound>(
     load<Inbound[]>("inbox.json", [], raw => (Array.isArray(raw) && raw.every(isInbound) ? raw : undefined)).map(m => [m.id, m]),
@@ -313,6 +313,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
     const row = (w: Worker) => {
       const l = liveSessions.get(w.id);
       return {
+        command: w.command, model: w.model,
         n: w.n, name: w.name, state: w.state, waitingOnLead: w.state === "ask", unread: w.unread,
         lastMessage: `${ago(w.lastAt, at)} ago`,
         live: l ? `${l.status ?? "status unknown"}${l.fresh ? "" : ` ${ago(l.since, at)}`}` : w.state === "gone" ? "stopped" : "not on intercom",
@@ -453,7 +454,8 @@ export function createCrew(dir: string, deps: CrewDeps) {
     runId: randomUUID(),
     runScoped: true,
     cwd: req.cwd,
-    model: req.model || deps.defaultModel || DEFAULT_MODEL,
+    command: req.command || process.env.PI_CREW_PI_COMMAND || "pi",
+    model: req.model || (req.command ? undefined : deps.defaultModel?.trim() || undefined),
     ...(req.allowDefaultBranch ? { allowDefaultBranch: true } : {}),
     n: nextNumber(workers.values()),
     ...(req.group ? { group: req.group } : {}),

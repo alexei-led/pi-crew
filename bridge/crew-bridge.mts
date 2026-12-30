@@ -62,6 +62,9 @@ function removeStaleCrews(keep: string) {
 }
 
 async function serve(key: string, leadName: string) {
+  if (process.env.PI_CODING_AGENT_DIR?.trim().startsWith("~")) {
+    throw new Error("PI_CODING_AGENT_DIR: use an absolute path instead of a literal ~");
+  }
   const pkg = intercomPkg();
   // The one cast of the untyped import; IntercomClient mirrors the part of the class the bridge uses.
   const { IntercomClient: Client } = (await import(join(pkg, "broker/client.ts"))) as { IntercomClient: new () => IntercomClient };

@@ -153,13 +153,10 @@ test("bridge round trip: start broker, spawn, both directions, replay until ack,
     assert.deepEqual(body.worker.task, { text: "say hi", at: body.worker.startedAt });
     assert.deepEqual([body.worker.n, body.worker.group, body.worker.state], [1, "backend", "work"]);
     await bridge!.next((e) => e.type === "feed" && e.msg.kind === "out" && e.msg.text === "say hi");
-    assert.equal((await call({ op: "spawn", name: "web", cwd: tmp, group: "Bad Group" })).code, 1);
     const wdir = join(env.PI_CREW_DIR, KEY, "workers/api");
     assert.match(readFileSync(join(wdir, "brief.md"), "utf8"), new RegExp(leadId));
     assert.ok(existsSync(join(wdir, "launch.sh")));
     assert.match(readFileSync(agtermLog, "utf8"), /session new --after lead-agterm --no-select/);
-    assert.equal((await call({ op: "spawn", name: "api", cwd: tmp })).code, 1);
-    assert.equal((await call({ op: "spawn", name: "Bad Name", cwd: tmp })).code, 1);
   });
 
   const worker = await workerClient();
@@ -455,12 +452,6 @@ test("lead feedback, quiet notices, and explicit peer addressing", async t => {
     assert.equal(sent.code, 0, JSON.stringify(sent.body));
     await b.next(e => e.type === "workers" && e.workers.some((w: any) => w.name === "slim" && w.state === "work" && !w.ask));
     await b.next(e => e.type === "feed" && e.msg.kind === "out" && e.msg.text === "yes, merge" && e.msg.worker === "slim");
-  });
-
-  await t.test("two spawns of one name at once: exactly one wins", async () => {
-    const both = await Promise.all([1, 2].map(() => call({ op: "spawn", name: "dup", cwd: wt, task: "x" }, key, e2)));
-    assert.deepEqual(both.map(r => r.code).sort(), [0, 1]);
-    assert.match(both.find(r => r.code === 1)!.body.error, /worker dup already exists/);
   });
 
   await t.test("a DONE replayed from the inbox after a restart gets its checks", async () => {

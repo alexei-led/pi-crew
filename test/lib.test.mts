@@ -2,7 +2,7 @@ import { strict as assert } from "node:assert";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, writeFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test } from "node:test";
 
 import {
@@ -69,6 +69,18 @@ test("launchScript passes hostile values through the shell unchanged", () => {
     assert.equal(realpathSync(out[0]!), realpathSync(cwd));
   }
   assert.throws(() => execFileSync("test", ["-e", join(dir, "pwned")]));
+});
+
+test("launcher carries the lead broker directory and omits an unspecified model", () => {
+  const script = launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", { PI_CODING_AGENT_DIR: "/tmp/agent space" });
+  assert.match(script, /export PI_CODING_AGENT_DIR='\/tmp\/agent space'/);
+  assert.match(script, /exec 'pi' --name 'api'/);
+  const custom = launchScript({ name: "api", id: "id", cwd: "/tmp", command: "other" }, "/brief",
+    { PI_CREW_PI_COMMAND: "lead", PI_CODING_AGENT_DIR: "rel/agent" });
+  assert.ok(custom.includes("export PI_CODING_AGENT_DIR='" + resolve("rel/agent") + "'"));
+  assert.match(custom, /exec 'other' --name/);
+  assert.doesNotMatch(script, /--model/);
+  assert.match(launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", {}), /unset PI_CODING_AGENT_DIR/);
 });
 
 test("classify reads the Q:/DONE: markers, an intercom ask and a trailing question", () => {
@@ -153,15 +165,16 @@ test("readJson is undefined for a missing file and throws for anything unreadabl
   assert.equal(readJson(file), undefined);
 });
 
-test("upgrade drops records without name, id, cwd or model", () => {
+test("upgrade retains records without a selected model and rejects invalid identity or model", () => {
   const ok = { name: "a", id: "1", cwd: "/", model: "m" };
   const bad = [null, 7, "x", [], {}, { ...ok, name: undefined }, { ...ok, id: 3 }, { ...ok, cwd: "" }, { ...ok, model: null }];
-  assert.deepEqual(upgrade([...bad, ok], 9).map(w => w.name), ["a"]);
+  assert.deepEqual(upgrade([...bad, ok, { name: "default", id: "2", cwd: "/" }], 9).map(w => w.name), ["a", "default"]);
 });
 
 test("parseRequest accepts each op and rejects wrong types with the field name", () => {
   const good: Array<[unknown, unknown]> = [
     [{ op: "list" }, { op: "list" }],
+    [{ op: "spawn", name: "a", cwd: "/", command: "/opt/pi work" }, { op: "spawn", name: "a", cwd: "/", command: "/opt/pi work" }],
     [
       { op: "send", to: "a", text: "t", extra: 1 },
       { op: "send", to: "a", text: "t" },
@@ -205,6 +218,8 @@ test("parseRequest accepts each op and rejects wrong types with the field name",
   ];
   for (const [input, parsed] of good) assert.deepEqual(parseRequest(input), parsed);
   const bad: Array<[unknown, RegExp]> = [
+    [{ op: "spawn", command: "./wrapper" }, /command/],
+    [{ op: "spawn", command: "~/bin/pi" }, /command/],
     [null, /must be a JSON object/],
     [[], /must be a JSON object/],
     [{}, /unknown op undefined/],

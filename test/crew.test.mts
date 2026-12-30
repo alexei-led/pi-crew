@@ -91,6 +91,18 @@ async function until(check: () => boolean, what: string) {
   assert.ok(check(), `timed out waiting for ${what}`);
 }
 
+test("spawn uses Pi's default model and a per-worker executable when requested", async () => {
+  const s = setup();
+  for (const [name, model] of [["api", undefined], ["web", "other/model"]] as const) {
+    const command = "/opt/pi personal";
+    await s.crew.handle({ op: "spawn", name, cwd: "/work", command, model });
+    const script = readFileSync(join(s.dir, "workers", name, "launch.sh"), "utf8");
+    assert.ok(script.includes("exec '/opt/pi personal'" + (model ? " --model 'other/model'" : "") + " --name"));
+    const worker = lastWorkers(s).find(w => w.name === name);
+    assert.deepEqual([worker?.command, worker?.model], [command, model]);
+  }
+});
+
 test("spawn records the worker, writes brief and launcher, opens the agterm session after the lead's", async () => {
   const s = setup();
   const { worker } = (await s.crew.handle({
@@ -635,7 +647,7 @@ test("a state file that is missing is empty without a fuss; worker records witho
   const ok = { name: "api", id: LEGACY_API_ID, cwd: "/w", model: "m", n: 1, state: "work", unread: 0, startedAt: 1, lastAt: 1 };
   writeFileSync(join(dir, "workers.json"), JSON.stringify([ok, { name: "ghost" }, null]));
   const s = setup({ dir });
-  assert.match(errors(s)[0]!, /workers\.json: dropped 2 record\(s\) without name, id, cwd or model/);
+  assert.match(errors(s)[0]!, /workers\.json: dropped 2 record\(s\) without name, id or cwd, or with an invalid model/);
   s.crew.ready();
   assert.deepEqual(eventsOf(s, "ready")[0]!.workers.map(w => w.name), ["api"]);
   assert.ok(!existsSync(join(dir, "workers.json.bad-1000000")), "a readable list is not set aside");

@@ -77,7 +77,7 @@ function thread($: Engine, c: Ctx, w?: CrewWorker) {
     </Box>
     <Text bold>{clip(tag(w) + ' · ' + workerSummary(w, history?.messages ?? c.feed).label, cols)}</Text>
     {excerpt($, c, w.task?.text ?? 'No recorded assignment', 'task-' + w.name, 3)}
-    <Text dimColor>{clip(w.cwd + ' · ' + w.model, cols)}</Text>
+    <Text dimColor>{clip((w.command ? w.command + ' · ' : '') + w.cwd + ' · ' + (w.model ?? 'Pi default model'), cols)}</Text>
     {w.ask && <Box flexDirection="column"><Text color="warning">{'Waiting on lead · ' + age(w.ask.at, now)}</Text>{excerpt($, c, w.ask.text, 'question-' + w.ask.id, 3)}</Box>}
     <Box flexDirection="row" flexWrap="wrap" marginTop={1}>
       {history?.hasOlder && <Box marginRight={2}><Button plain hotkey="p" key="older" label="older retained messages" onPress={() => loadHistory($, true)} /></Box>}
