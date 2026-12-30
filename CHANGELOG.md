@@ -1,10 +1,24 @@
 # Changelog
 
-## Unreleased
+## [0.10.0]
 
-Workers now use `pi` and its own model by default. A per-worker `command` selects a trusted wrapper and skips the lead's default model. Pass `model` to override the wrapper.
+### Summary
 
-**Upgrade:** To keep the previous defaults, set `PI_CREW_PI_COMMAND=pi-work` and `PI_CREW_DEFAULT_MODEL=router/openai-work` before starting Claude Code.
+Run Pi workers without a built-in work-profile dependency, and choose a trusted executable and model per worker.
+
+### Changes
+
+- Use `pi` and its configured model by default. Set `command` and `model` per worker to mix profiles; an explicit command does not inherit the lead's default model.
+- Pass the lead's Pi agent directory and intercom scope to workers. Workers must share the same broker and scope to exchange messages. Wrappers must preserve those settings.
+- Show the worker command in the crew pane and list. Absolute command paths or executable names on PATH are supported.
+
+### Upgrade
+
+Before starting Claude Code, set `PI_CREW_PI_COMMAND=pi-work` and `PI_CREW_DEFAULT_MODEL=router/openai-work` if you need the previous defaults. Without these settings, new workers use `pi` and its configured model instead. Reload the plugin or restart Claude Code after updating.
+
+Mixing work and personal profiles can send code and messages to a different provider; choose each worker's profile deliberately.
+
+[Compare v0.9.0...v0.10.0](https://github.com/alexei-led/pi-crew/compare/v0.9.0...v0.10.0)
 
 ## [0.9.0]
 
