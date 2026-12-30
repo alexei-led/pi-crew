@@ -3,7 +3,7 @@
 import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 
 import type { CrewMsg, CrewRequest as Request, CrewWorker } from "../types/index.d.ts";
 
@@ -25,7 +25,6 @@ export const controlPath = (key: string, env: Env = process.env) => join(crewDir
 export const KEY = /^[A-Za-z0-9-]{1,64}$/;
 export const WORKER_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 export const GROUP_NAME = /^[a-z][a-z0-9-]{0,23}$/;
-export const DEFAULT_MODEL = "router/openai-work";
 /** How much of a message the worker record keeps as its preview; the feed keeps it whole. */
 export const PREVIEW_LIMIT = 300;
 /** An open question keeps far more than a preview: the pane's "full question" and `list` show it. */
@@ -102,10 +101,11 @@ export function parseRequest(raw: unknown): Request {
       };
     }
     case "spawn": {
-      const [model, task, group, allowDefaultBranch] = [optStr("model"), optStr("task"), optStr("group"), optBool("allowDefaultBranch")];
+      const [model, command, task, group, allowDefaultBranch] = [optStr("model"), optStr("command"), optStr("task"), optStr("group"), optBool("allowDefaultBranch")];
+      if (command !== undefined && !command.trim()) throw new Error('spawn: "command" must not be empty');
       return {
         op, name: str("name"), cwd: str("cwd"),
-        ...(model !== undefined ? { model } : {}), ...(task !== undefined ? { task } : {}), ...(group !== undefined ? { group } : {}),
+        ...(model !== undefined ? { model } : {}), ...(command !== undefined ? { command } : {}), ...(task !== undefined ? { task } : {}), ...(group !== undefined ? { group } : {}),
         ...(allowDefaultBranch !== undefined ? { allowDefaultBranch } : {}),
       };
     }
@@ -286,11 +286,11 @@ export const nextNumber = (workers: Iterable<Worker>) => Math.max(0, ...[...work
 
 type Identified = Partial<Worker> & Pick<Worker, "name" | "id" | "cwd" | "model">;
 const hasIdentity = (w: unknown): w is Identified =>
-  isRecord(w) && [w.name, w.id, w.cwd, w.model].every(v => typeof v === "string" && v !== "");
+  isRecord(w) && [w.name, w.id, w.cwd].every(v => typeof v === "string" && v !== "") && (w.model === undefined || (typeof w.model === "string" && w.model !== ""));
 
 /**
  * Records written by 0.1 lack the 0.2 fields: number them in file order and assume they still run. A record without
- * name, id, cwd or model cannot be a worker and is dropped.
+ * name, id or cwd cannot be a worker and is dropped.
  */
 export function upgrade(list: unknown[], now = Date.now()): Worker[] {
   const valid = list.filter(hasIdentity);
@@ -360,10 +360,10 @@ export function shellQuote(value: string): string {
 }
 
 /**
- * The launcher a new agterm session runs: fixed intercom id, fixed name, chosen model. `CREW_NET_ROLE=worker` tells
+ * The launcher a new agterm session runs: fixed intercom id and name, with an optional model. `CREW_NET_ROLE=worker` tells
  * crew-net, when it is installed, that this session's lead speaks for it: no team items come here and it cannot post.
  */
-export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model">, briefPath: string, env: Env = process.env): string {
+export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model">, briefPath: string, env: Env = process.env, command?: string): string {
   return [
     "#!/bin/sh",
     "set -eu",
@@ -371,9 +371,10 @@ export function launchScript(worker: Pick<Worker, "name" | "id" | "cwd" | "model
     `export PI_INTERCOM_STABLE_ID=${shellQuote(worker.id)}`,
     // agterm launches in its own environment, not the lead bridge's.
     `export PI_INTERCOM_SCOPE_ID=${shellQuote(env.PI_INTERCOM_SCOPE_ID ?? "")}`,
+    env.PI_CODING_AGENT_DIR?.trim() ? `export PI_CODING_AGENT_DIR=${shellQuote(resolve(env.PI_CODING_AGENT_DIR.trim()))}` : "unset PI_CODING_AGENT_DIR",
     "export CREW_NET_ROLE=worker",
     `cd ${shellQuote(worker.cwd)}`,
-    `exec ${shellQuote(env.PI_CREW_PI_COMMAND ?? "pi-work")} --model ${shellQuote(worker.model)} --name ${shellQuote(worker.name)} ${shellQuote(`@${briefPath}`)}`,
+    `exec ${shellQuote(command || env.PI_CREW_PI_COMMAND || "pi")}${worker.model ? ` --model ${shellQuote(worker.model)}` : ""} --name ${shellQuote(worker.name)} ${shellQuote(`@${briefPath}`)}`,
     "",
   ].join("\n");
 }

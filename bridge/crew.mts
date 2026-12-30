@@ -6,7 +6,7 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 
 import {
-  DEFAULT_MODEL, FEED_LINES, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
+  FEED_LINES, FEED_PER_WORKER, FEED_REPLAY, FEED_TTL_MS, GROUP_NAME, PREVIEW_LIMIT, WORKER_NAME, appendLine, applyIn, applyOut, classify, defaultBranch, errorMessage, idleDue,
   isNoSuchSession, isRecord, launchScript, nextNumber, parseDone, parseRequest, parseSessionId, prune, quietSince, readJson, readLines, resolveTarget,
   setAside, stableId, trackLive, upgrade, verifyDone, workerBrief, writeJson, writeLines, type Git, type Live, type Msg, type SessionInfo, type Worker,
 } from "./lib.mts";
@@ -101,7 +101,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
   const feedFile = join(dir, "feed.jsonl");
   const records = load<unknown[]>("workers.json", [], raw => (Array.isArray(raw) ? raw : undefined));
   const workers = new Map<string, Worker>(upgrade(records, now()).map(w => [w.name, w]));
-  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id, cwd or model` });
+  if (workers.size < records.length) emit({ type: "error", error: `workers.json: dropped ${records.length - workers.size} record(s) without name, id or cwd` });
   // Reports the lead has not yet taken in. Kept on disk so a bridge restart or mod reload replays them.
   const inbox = new Map<string, Inbound>(
     load<Inbound[]>("inbox.json", [], raw => (Array.isArray(raw) && raw.every(isInbound) ? raw : undefined)).map(m => [m.id, m]),
@@ -453,7 +453,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
     runId: randomUUID(),
     runScoped: true,
     cwd: req.cwd,
-    model: req.model || deps.defaultModel || DEFAULT_MODEL,
+    ...((req.model || deps.defaultModel) ? { model: req.model || deps.defaultModel } : {}),
     ...(req.allowDefaultBranch ? { allowDefaultBranch: true } : {}),
     n: nextNumber(workers.values()),
     ...(req.group ? { group: req.group } : {}),
@@ -467,13 +467,13 @@ export function createCrew(dir: string, deps: CrewDeps) {
   });
 
   /** Writes the brief and the launcher the agterm session runs; returns the launcher's path. */
-  const writeLaunchFiles = (worker: Worker, task?: string) => {
+  const writeLaunchFiles = (worker: Worker, task?: string, command?: string) => {
     const wdir = join(dir, "workers", worker.name);
     mkdirSync(wdir, { recursive: true, mode: 0o700 });
     const briefPath = join(wdir, "brief.md");
     writeFileSync(briefPath, workerBrief(lead, worker, task), { mode: 0o600 });
     const launch = join(wdir, "launch.sh");
-    writeFileSync(launch, launchScript(worker, briefPath));
+    writeFileSync(launch, launchScript(worker, briefPath, process.env, command));
     chmodSync(launch, 0o700);
     return launch;
   };
@@ -505,7 +505,7 @@ export function createCrew(dir: string, deps: CrewDeps) {
       await refuseDefaultBranch(req);
       const at = now();
       const worker = newWorker(req, at);
-      const launch = writeLaunchFiles(worker, req.task);
+      const launch = writeLaunchFiles(worker, req.task, req.command);
       // Recorded before agterm runs, so its id resolves for sends even while the session starts.
       workers.set(worker.name, worker);
       saveWorkers();

@@ -8,7 +8,7 @@ export type CrewWorker = {
   name: string
   id: string
   cwd: string
-  model: string
+  model?: string
   allowDefaultBranch?: boolean
   agtermSession?: string
   /** Spawn order: the number the UI shows next to the name. Not reused while the record exists. */
@@ -59,7 +59,7 @@ export type CrewRequest =
   | { op: 'list'; scope?: 'crew' | 'related' | 'all' }
   | { op: 'send'; to: string; text: string; replyTo?: string; task?: string }
   | { op: 'history'; name: string; runId?: string; before?: string; limit?: number }
-  | { op: 'spawn'; name: string; cwd: string; model?: string; task?: string; group?: string; allowDefaultBranch?: boolean }
+  | { op: 'spawn'; name: string; cwd: string; model?: string; command?: string; task?: string; group?: string; allowDefaultBranch?: boolean }
   | { op: 'stop'; name: string }
   | { op: 'read'; name: string }
   | { op: 'focus'; name: string }

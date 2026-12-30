@@ -136,7 +136,7 @@ Tasks typed directly into a worker terminal do not update the crew's assignment 
 
 | Tool | Arguments and behavior |
 | --- | --- |
-| `mcp__pi-crew__spawn` | `{name, cwd, task?, group?, model?, allowDefaultBranch?}`. Starts a worker in agterm. |
+| `mcp__pi-crew__spawn` | `{name, cwd, task?, group?, model?, command?, allowDefaultBranch?}`. Starts a worker in agterm. |
 | `mcp__pi-crew__send` | `{to, text, replyTo?, task?}`. Sends instructions or an answer. Use `task` only for a new assignment. |
 | `mcp__pi-crew__list` | `{scope?}`. Defaults to Pi crew state, waiting questions, and delivery health. Use `scope: "related"` or `scope: "all"` to discover other live sessions. `delivery.awaitingAck` counts reports still pending at the bridge. `leadDelivery` reports bridge state, wake retries, and failed acknowledgements awaiting retry. |
 | `mcp__pi-crew__stop` | `{name}`. Closes a worker session. A second stop forgets it. |
@@ -156,8 +156,8 @@ Set these in the environment inherited by Claude Code.
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `PI_CREW_PI_COMMAND` | `pi-work` | One executable name/path, not a shell command with arguments. |
-| `PI_CREW_DEFAULT_MODEL` | `router/openai-work` | Model id available in your Pi installation. |
+| `PI_CREW_PI_COMMAND` | `pi` | Default executable name/path, not a shell command with arguments. A worker’s `command` overrides it. |
+| `PI_CREW_DEFAULT_MODEL` | unset | Optional default model id. A worker’s `model` overrides it; otherwise Pi chooses its configured model. |
 | `PI_CREW_INTERCOM_PKG` | `~/.pi/agent/npm/node_modules/pi-intercom` | Installed package directory. Its sibling `tsx` runs the bridge and tests. |
 | `PI_CREW_HISTORY_LIMIT` | `50` | Messages retained per worker run, within the age/global bounds. Integer 1–500; invalid values use 50. |
 | `PI_CREW_IDLE_MIN` | `10` | Quiet threshold in minutes. Zero, negative, or invalid values disable it. |
@@ -166,6 +166,10 @@ Set these in the environment inherited by Claude Code.
 History expires after 24 hours and remains subject to the global feed bound. Increasing a cap cannot restore discarded messages.
 `PI_CODING_AGENT_DIR` selects pi-intercom's broker state location, not pi-crew's package lookup.
 Workers launched in agterm inherit the lead's `PI_INTERCOM_SCOPE_ID`, if set.
+
+The lead does not infer its work or personal profile. For a mixed crew, supply `command` (one executable or wrapper path, no arguments) and/or `model` per worker. All Pi workers and the bridge must use the same pi-intercom broker and scope. The launcher carries the lead's `PI_CODING_AGENT_DIR` (resolved to an absolute path) and scope; when the lead has no agent directory override it clears that variable so Pi uses its normal directory. A wrapper that changes either setting can disconnect the worker from the crew. Separate agent directories do not automatically share a broker; independently configured agents can join only if their intercom transport is configured to use the same broker. Pi and pi-intercom must be installed and available to each worker.
+
+Mixing work and personal models can send tasks, source code and messages across those boundaries. Choose commands and models deliberately; the crew does not enforce organizational data policy. Workers have their process's full credentials and access, and worktrees are not sandboxes.
 
 ## Update and troubleshoot
 

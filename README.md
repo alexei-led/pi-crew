@@ -29,16 +29,9 @@ You need:
 
 - Claude Code with **mod support and native agent APIs** (tested on 2.1.323), running inside agterm with `agtermctl` on `PATH`.
 - Pi with pi-intercom and its sibling `tsx` package installed. The default location is `~/.pi/agent/npm/node_modules/`.
-- A Pi executable and an available model. The defaults, `pi-work` and `router/openai-work`, require your own setup.
+- A `pi` executable and a model configured in Pi. pi-crew does not choose a work or personal profile.
 
-To use the regular `pi` executable, set these **before starting Claude Code**:
-
-```sh
-export PI_CREW_PI_COMMAND=pi
-export PI_CREW_DEFAULT_MODEL='<provider/model available in your Pi setup>'
-```
-
-Replace the model placeholder with your model id. For custom install paths, see [settings](docs/guide.md#settings).
+By default workers use `pi` and its configured model. To choose a different executable or default model, set `PI_CREW_PI_COMMAND` and/or `PI_CREW_DEFAULT_MODEL` before starting Claude Code. Individual workers can also specify `command` and `model`. See [settings](docs/guide.md#settings) for mixed profiles and broker requirements.
 
 ```sh
 claude plugin marketplace add alexei-led/pi-crew

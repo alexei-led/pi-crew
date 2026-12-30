@@ -1,6 +1,6 @@
 ---
 name: pi-crew
-description: Lead Pi coding agents (pi-work) as workers from Claude Code over pi-intercom — spawn them in agterm, give tasks, receive their reports, answer their questions. Use when the user asks to spawn, start, hire, or delegate to Pi agents/workers, run a crew or team of Pi agents, or talk to a Pi session over intercom. NOT for Claude subagents (Agent tool) or visible peer chat typed into a pane (peer-chat).
+description: Lead Pi coding agents (Pi) as workers from Claude Code over pi-intercom — spawn them in agterm, give tasks, receive their reports, answer their questions. Use when the user asks to spawn, start, hire, or delegate to Pi agents/workers, run a crew or team of Pi agents, or talk to a Pi session over intercom. NOT for Claude subagents (Agent tool) or visible peer chat typed into a pane (peer-chat).
 ---
 
 # Leading a Pi crew
@@ -13,7 +13,7 @@ Words: the **crew** is the workers this session leads (`/crew`). The **team** is
 
 | Tool | Use |
 | --- | --- |
-| `mcp__pi-crew__spawn` `{name, cwd, task?, group?, model?, allowDefaultBranch?}` | Start `pi-work` in a new agterm session after this one. Give `task` to start work at once. `group` (e.g. `backend`) groups workers in the pane. `model` is a Pi router profile, default `router/openai-work`. A task in a checkout on the default branch is refused: give the worker a worktree, or set `allowDefaultBranch` for work that edits nothing. |
+| `mcp__pi-crew__spawn` `{name, cwd, task?, group?, model?, command?, allowDefaultBranch?}` | Start Pi in a new agterm session after this one. Give `task` to start work at once. `group` (e.g. `backend`) groups workers in the pane. `model` selects a Pi model; omitted uses Pi defaults. `command` selects a Pi executable or profile wrapper for that worker; omitted uses the configured command or `pi`. A task in a checkout on the default branch is refused: give the worker a worktree, or set `allowDefaultBranch` for work that edits nothing. |
 | `mcp__pi-crew__send` `{to, text, replyTo?, task?}` | Address an owned worker by name or a non-crew peer by exact live broker ID. Set `task` to a short assignment summary for NEW work; omit it for answers and nudges. A reply must match the retained sender and current worker run; a failed reply never falls back to an unthreaded send. |
 | `mcp__pi-crew__list` | By default, current Pi crew state and delivery health. Request `related` or `all` explicitly to discover other live sessions. Related matches physical checkout, shared clone, or canonical repo of the lead or a current owned worker; it does not authorize alias-based sends to peers. |
 | `mcp__pi-crew__stop` `{name}` | Close a worker's agterm session. It stays listed as stopped for 30 minutes; stopping it again forgets it. |

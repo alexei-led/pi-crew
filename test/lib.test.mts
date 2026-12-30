@@ -71,6 +71,14 @@ test("launchScript passes hostile values through the shell unchanged", () => {
   assert.throws(() => execFileSync("test", ["-e", join(dir, "pwned")]));
 });
 
+test("launcher carries the lead broker directory and omits an unspecified model", () => {
+  const script = launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", { PI_CODING_AGENT_DIR: "/tmp/agent space" });
+  assert.match(script, /export PI_CODING_AGENT_DIR='\/tmp\/agent space'/);
+  assert.match(script, /exec 'pi' --name 'api'/);
+  assert.doesNotMatch(script, /--model/);
+  assert.match(launchScript({ name: "api", id: "id", cwd: "/tmp" }, "/tmp/brief", {}), /unset PI_CODING_AGENT_DIR/);
+});
+
 test("classify reads the Q:/DONE: markers, an intercom ask and a trailing question", () => {
   const cases: Array<[string, boolean, string, string]> = [
     ["Q: drop it?", false, "ask", "drop it?"],
@@ -153,15 +161,16 @@ test("readJson is undefined for a missing file and throws for anything unreadabl
   assert.equal(readJson(file), undefined);
 });
 
-test("upgrade drops records without name, id, cwd or model", () => {
+test("upgrade retains records without a selected model and rejects invalid identity or model", () => {
   const ok = { name: "a", id: "1", cwd: "/", model: "m" };
   const bad = [null, 7, "x", [], {}, { ...ok, name: undefined }, { ...ok, id: 3 }, { ...ok, cwd: "" }, { ...ok, model: null }];
-  assert.deepEqual(upgrade([...bad, ok], 9).map(w => w.name), ["a"]);
+  assert.deepEqual(upgrade([...bad, ok, { name: "default", id: "2", cwd: "/" }], 9).map(w => w.name), ["a", "default"]);
 });
 
 test("parseRequest accepts each op and rejects wrong types with the field name", () => {
   const good: Array<[unknown, unknown]> = [
     [{ op: "list" }, { op: "list" }],
+    [{ op: "spawn", name: "a", cwd: "/", command: "/opt/pi work" }, { op: "spawn", name: "a", cwd: "/", command: "/opt/pi work" }],
     [
       { op: "send", to: "a", text: "t", extra: 1 },
       { op: "send", to: "a", text: "t" },
